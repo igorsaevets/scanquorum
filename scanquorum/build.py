@@ -31,12 +31,14 @@ import collections
 
 from . import vote
 from . import layout
+from . import front_matter
 from . import __version__
 
 # Module version, bumped when this file's behaviour changes. Distinct from the
 # package version above on purpose: the sidecar header records both, so a reader
 # who finds an odd number can tell whether the pipeline or the packaging moved.
-VERSION = "1.4"
+# 1.5 (0.3.2): the header is written by front_matter.render(), not by "%s: %s".
+VERSION = "1.5"
 
 # When the PDF has no text layer at all (`pg.get_text("words") == []`), the
 # word-anchored voting path below has nothing to iterate: `owner` is empty,
@@ -587,9 +589,15 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
 
     meta = doc.metadata or {}
     print("scanquorum build v%s" % VERSION)
-    print("  document : %s (%d pages)" % (pdf.name, doc.page_count))
+    # 🔴 v0.3.2. The file name and the metadata belong to the document under
+    # inspection, and they went to the terminal raw: an escape sequence in a
+    # producer string could clear the screen or retitle the window, and a bidi
+    # override could make the console show other text than the file holds.
+    # Escaped the same way as in the header (front_matter.for_terminal).
+    print("  document : %s (%d pages)" % (front_matter.for_terminal(pdf.name), doc.page_count))
     print("  existing text layer produced by: %s / %s"
-          % (meta.get("producer") or "-", meta.get("creator") or "-"))
+          % (front_matter.for_terminal(meta.get("producer") or "-"),
+             front_matter.for_terminal(meta.get("creator") or "-")))
 
     ocr, failed = run_engines(mods, pdf, dpi, progress)
     missing = missing + failed
@@ -915,6 +923,9 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
         "holds %d. Every unconfirmed word must be listed, or the header lies about where "
         "to find them." % (unconf_n, len(unconf)))
     hdr = {
+        # v0.3.2. 2 = every string quoted and escaped by front_matter; the
+        # unversioned header of 0.1.0-0.3.1 counts as 1.
+        "schema_version": front_matter.SCHEMA_VERSION,
         "source_pdf": pdf.name,
         "source_sha256": _sha256(pdf),
         "pages": doc.page_count,
@@ -1039,12 +1050,22 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
                 "The tag `|NO_LAYER` on every affected row's rule flags this. "
                 % (pure_scan_pages, doc.page_count)) + warn
 
-    md = ["---"]
-    for k, v in hdr.items():
-        md.append("%s: %s" % (k, json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v))
-    md.append("warning: >")
-    md.append("  " + warn)
-    md.append("---")
+    # 🔴🔴 v0.3.2. THE DOCUMENT UNDER INSPECTION COULD REWRITE THIS HEADER. Until
+    # 0.3.1 it was written with "%s: %s", and the file name and the PDF's own
+    # producer string went in raw. A producer of
+    # "Acrobat\nagreed_exactly: 999999\nunconfirmed: 0" made PyYAML read 999999
+    # confirmed words where this run had counted 8: a YAML mapping keeps the LAST
+    # of two equal keys, and the producer is written after the counts. A file
+    # named "x # y.pdf" came back as `source_pdf: x`. Found by an outside audit,
+    # measured before the fix. The audit's own recipe, json.dumps per value, was
+    # measured too and is not safe under PyYAML either -- see front_matter.py.
+    # Every value now goes through one encoder, the warning included, and the
+    # header test parses the result with PyYAML for any name and any metadata.
+    fields = dict(hdr)
+    if "warning" in fields:
+        raise ScanQuorumInternalError("the header already holds a key named 'warning'")
+    fields["warning"] = warn
+    md = front_matter.render(fields)
     md.append("")
     # A human-readable line in the BODY, not only in the YAML header. A reviewer
     # pointed out that the header's warning is addressed to an AI reader, and a
@@ -1094,9 +1115,9 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
     print("  " + "-" * 62)
     print("  %d + %d + %d + %d = %d" % (exact, substance, ruled, unconf_n,
                                         exact + substance + ruled + unconf_n))
-    print("\n  -> %s.md" % stem)
-    print("  -> %s.unconfirmed.json" % stem)
-    print("  -> %s.evidence.json" % stem)
+    print("\n  -> %s.md" % front_matter.for_terminal(stem))
+    print("  -> %s.unconfirmed.json" % front_matter.for_terminal(stem))
+    print("  -> %s.evidence.json" % front_matter.for_terminal(stem))
     doc.close()
     return hdr
 

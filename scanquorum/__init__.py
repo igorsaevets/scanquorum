@@ -3,7 +3,7 @@ engines agree, and show you the ones they do not.
 
 No language model is involved in transcription. See README.md.
 """
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 # v0.3.1: the exceptions a caller of `build()` handles, importable from the
 # package itself. Lazy, so `import scanquorum` (and the replay suites, which

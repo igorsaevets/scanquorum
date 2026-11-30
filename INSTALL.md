@@ -38,7 +38,12 @@ independent OCR opinion and a quorum that mostly agrees with itself.
 
 ## 1. Python
 
-Python **3.9 or newer**. Measured on **3.14.6**.
+Python **3.10 or newer**. Measured on **3.14.6**.
+
+Since 0.3.2 the floor is 3.10 because of the PDF parser, not the language. The newest PyMuPDF
+that installs on 3.9 bundles a MuPDF inside the ranges of two published CVEs (CVE-2026-25556,
+CVE-2026-3308). On 3.9, `pip install scanquorum` stops at 0.3.1, which has the header defect
+0.3.2 fixes ([CHANGELOG.md](CHANGELOG.md)).
 
 ```bash
 python --version

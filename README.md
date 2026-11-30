@@ -73,10 +73,17 @@ last row is written to a side file with page and coordinates for each word.
 > second engine agreeing, and overstated the only claim this project makes by eleven points.
 > It was found by an outside reviewer. See [CHANGELOG.md](CHANGELOG.md).
 
-**4. Never invents a character.** Every rule in the decision engine returns a candidate that
-some engine actually proposed, or nothing. There is no code path that composes text. This is
-the property that makes the output safe to paste into a filing, and it is verified by a test
-you can run yourself.
+**4. Never composes a word from guesses, but it does normalize punctuation (being fixed).**
+Every rule in the decision engine chooses among the readings the engines actually proposed, or
+chooses nothing. There is no code path that writes a word no engine read. The text written to
+the file is a *normalized* form of the chosen reading, though, not the reading itself. Unicode
+NFKC is applied, every dash becomes `-`, and a run of the same punctuation mark becomes one.
+Measured on 0.3.1, and unchanged in 0.3.2: a line that every engine read as
+`Act (1933)); see 1182(a)(9));` is written `Act (1933); see 1182(a)(9);`, and both `...` and `…`
+are written `.`. In a quotation, that is the difference between an omission and a full stop.
+Until this is fixed ([testing/PLANNED.md](testing/PLANNED.md), P10), check punctuation against
+the PDF before you paste a passage into a filing. Earlier versions of this README said the
+property was verified by a test. No test checked it.
 
 **5. Writes a Markdown file next to the PDF.** Because your search tool cannot read a PDF and
 never told you, and because an AI given a `.md` file with a provenance header behaves very
@@ -180,37 +187,45 @@ Everything above is reproducible from this repository: `samples/` contains all f
 
 ## The .md sidecar, and why it has a header
 
-This is real output, copied from a run of `samples/02-...pdf`, not an illustration:
+This is real output, not an illustration. It was copied from a 0.3.2 run of `samples/02-...pdf`
+with Tesseract 5.5.3 on Windows. Only the `warning` line is shortened here; in the file it is
+one line of 1,234 characters:
 
 ```markdown
 ---
-source_pdf: 02-matter-of-gaglioti-14-IN-Dec-677.pdf
-source_sha256: 12ed016f49855cfce9561ae6214eb7baa395113c778b228c4ea75b3bd306b705
+schema_version: 2
+source_pdf: "02-matter-of-gaglioti-14-IN-Dec-677.pdf"
+source_sha256: "12ed016f49855cfce9561ae6214eb7baa395113c778b228c4ea75b3bd306b705"
 pages: 2
 engines: ["pdf_layer", "rapidocr_en", "rapidocr_multi", "tesseract"]
 engines_unavailable: []
-frame_engine: rapidocr_en
+engines_unknown_name: []
+frame_engine: "rapidocr_en"
+frame_engine_pages: {"rapidocr_en": 2}
+pure_scan_pages: 0
+mixed_pages_with_recovered_lines: 0
+recovered_lines_not_in_pdf_layer: 0
+pages_without_ocr: 0
 words: 885
 agreed_exactly: 856
 agreed_on_digits_not_punctuation: 1
 chosen_by_rule_no_second_engine: 0
 unconfirmed: 28
-agreed_exactly_from_correlated_voters_only: 4
-unconfirmed_index: 02-matter-of-gaglioti-14-IN-Dec-677.unconfirmed.json
-existing_layer_producer: Acrobat PDFWriter 4.0 for Windows NT
-generated_by: scanquorum 0.1.0 (build.py v1.1)
-warning: >
-  Of the 885 words in this file, 856 were read IDENTICALLY by at least two
-  independent OCR engines. A further 1 were read with the same digits but
-  different punctuation ... Another 0 were chosen by dictionary or by pattern
-  with NO second engine agreeing. The remaining 28 are not confirmed at all and
-  are listed in ...unconfirmed.json with page and coordinates. ...
+agreed_exactly_from_correlated_voters_only: 3
+unconfirmed_index: "02-matter-of-gaglioti-14-IN-Dec-677.unconfirmed.json"
+existing_layer_producer: "Acrobat PDFWriter 4.0 for Windows NT"
+generated_by: "scanquorum 0.3.2 (build.py v1.5)"
+warning: "Of the 885 words in this file, 856 were read IDENTICALLY by at least two independent OCR engines. OF THOSE 856, HOWEVER, 3 WERE CARRIED ONLY BY ENGINES THAT SHARE A TEXT DETECTOR ... The remaining 28 are not confirmed at all and are listed in 02-matter-of-gaglioti-14-IN-Dec-677.unconfirmed.json with page and coordinates. ..."
 ---
 ```
 
+Every string is quoted, and every character that could end a line or hide text is escaped. The
+file name and the PDF's producer belong to the document under inspection; until 0.3.1 they went
+in raw, and a PDF could overwrite any count above (see [CHANGELOG.md](CHANGELOG.md), 0.3.2).
+
 Three fields there are worth more than the rest.
 
-`agreed_exactly_from_correlated_voters_only: 4` says that four of the confirmed words were
+`agreed_exactly_from_correlated_voters_only: 3` says that three of the confirmed words were
 carried **only** by `rapidocr_multi` and `rapidocr_en`, which share a text detector. That is
 one opinion agreeing with itself, and the header says so instead of counting it as two.
 
@@ -229,14 +244,14 @@ asserted to equal the number of entries in the file it names, so the sentence "l
 a fact rather than a caption.
 
 Note what the header does **not** do: unconfirmed words are **not marked inline** in the body.
-That is deliberate, because inline markers would break the byte-for-byte quotation this tool
-exists to make possible, but it means the index is not optional.
+That is deliberate, because inline markers would break the quotation this tool exists to make
+possible, but it means the index is not optional.
 
 That last field is addressed to the AI that will read the file. It is the cheapest useful
 thing in this project: a model handed a document that states its own uncertainty stops
-presenting guesses as quotations. The body below the header is clean text — greppable,
-quotable byte-for-byte, with `<!-- page 12 -->` markers so any quotation can be traced back to
-a page.
+presenting guesses as quotations. The body below the header is clean text: greppable, with
+`<!-- page 12 -->` markers so any quotation can be traced back to a page. It is not yet
+quotable byte-for-byte, because punctuation is normalized (point 4 above).
 
 ---
 

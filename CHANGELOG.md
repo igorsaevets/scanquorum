@@ -1,5 +1,121 @@
 # Changelog
 
+## 0.3.2 - 2026-11-30
+
+A security release. An outside audit of 0.3.1 found that the document under
+inspection can rewrite the `.md` header that reports on it. It also found that
+on Python 3.9 the only PDF parser pip can install has published CVEs. Both
+findings were reproduced here before the fix, and the new test fails on 0.3.1.
+Everything below the header is byte-identical to 0.3.1: the body, the two JSON
+sidecars and every count. That was compared on 12 synthetic runs, including runs
+with unconfirmed words.
+
+### A PDF could rewrite the header that reports on it
+
+The header was written with `"%s: %s"`. The file name and the PDF's producer
+string went in raw.
+
+- A producer of `"Acrobat\nagreed_exactly: 999999\nunconfirmed: 0"` made PyYAML
+  read `agreed_exactly: 999999` where the run had counted 8. A YAML mapping keeps
+  the last of two equal keys, and the producer is written after the counts.
+- A file named `sample # authoritative.pdf` came back as `source_pdf: sample`.
+- A producer with `: ` and a newline made the header unparseable.
+
+Every value now goes through one encoder (`scanquorum/front_matter.py`), the
+`warning` included. A string is one YAML double-quoted scalar on one line. These
+characters are written as `\xHH`, `\uHHHH` or `\UHHHHHHHH`:
+
+- control characters, DEL, U+FFFE and U+FFFF;
+- NEL, LS and PS, which are line breaks in YAML 1.1;
+- bidi controls, zero-width characters, the BOM, variation selectors and tag
+  characters, which can carry text a reader does not see;
+- the quote and the backslash.
+
+A lone surrogate, which no UTF-8 file can hold, is written as U+FFFD. Non-ASCII
+letters and emoji are written as themselves.
+
+`tests/test_front_matter.py` runs the attack end to end: a real PDF, stand-in
+OCR engines, PyYAML reading the result. It also round-trips a table of hostile
+strings and 4000 random strings over the whole code point range. The same output
+was checked once with ruamel.yaml 0.19.1 and js-yaml 4.1.0, both YAML 1.2. Each
+read 4047 of 4047 strings back unchanged. That check is not in the test suite.
+
+Not used: `json.dumps` per value, the audit's proposal. Measured with PyYAML
+6.0.3, NEL comes back as a space, and DEL, C1, U+FFFE and lone surrogates raise
+`ReaderError`. With `ensure_ascii=True` an emoji becomes two lone surrogates.
+
+The header format changes, so anything that parsed it by hand must change:
+
+- New first key `schema_version: 2`. The unversioned header of 0.1.0-0.3.1
+  counts as 1.
+- Strings are quoted. `warning` is one quoted line instead of a folded block.
+- `frame_engine` is `null` when no engine framed a page. It used to be the
+  string `None`.
+- `build()` returns `schema_version` in its dict too.
+
+The console summary printed the file name, producer and creator raw. An escape
+sequence there could clear the screen or retitle the window, and a bidi override
+could make the terminal show other text than the file held. They are printed
+with the same escapes now.
+
+### The PDF parser: Python 3.10+, PyMuPDF 1.28+
+
+ScanQuorum exists to open other people's PDFs, and it renders every page of a
+scan. NVD lists two high-severity MuPDF CVEs:
+
+- CVE-2026-25556: a double free, MuPDF 1.23.0-1.27.0;
+- CVE-2026-3308: a heap overflow in image loading, MuPDF 1.27.0.
+
+The newest PyMuPDF pip can install on Python 3.9 is 1.26.5. So the floor is now
+`requires-python >=3.10` and `pymupdf>=1.28,<2`; PyMuPDF 1.28 bundles MuPDF 1.28.
+On Python 3.9, pip keeps installing 0.3.1. `doctor` asks for 3.10.
+
+- CI tests 3.10, 3.12 and 3.14 on Linux, Windows and macOS. setup-python has
+  3.10 for `ubuntu-latest`, so the `ubuntu-24.04` special case of the 3.9 leg is
+  gone.
+- Every leg now also installs PyMuPDF and PyYAML and runs the header test.
+  On 3.10 that tests the oldest PyMuPDF the range allows.
+- The test also reads `pyproject.toml`, so the floor cannot be lowered without
+  a red test.
+
+### Corrections
+
+- README, point 4, "Never invents a character ... verified by a test you can
+  run yourself". The decision engine does choose only among readings the engines
+  proposed. The text it writes is a normalized form of that reading, though:
+  Unicode NFKC, every dash as `-`, and a run of one punctuation mark as one.
+  A line that every engine read as `Act (1933)); see 1182(a)(9));` is written
+  `Act (1933); see 1182(a)(9);`, and `...` and `…` are both written `.`. No test
+  checked the property. The README now says so; the fix is planned
+  (`testing/PLANNED.md`, P10) and is not in this release.
+- README, "byte-for-byte quotation" and "quotable byte-for-byte". Not true while
+  punctuation is normalized; both phrases are removed.
+- README, the header example, "real output, copied from a run". It was a 0.1.0
+  header, with fields that later versions added missing. It now comes from a
+  0.3.2 run of the same sample. `agreed_exactly_from_correlated_voters_only` is
+  3 there, not the 4 the old example showed; 0.3.1 also prints 3.
+- The 0.3.1 entry, "Python 3.9 stays supported ... not a patch-release change".
+  That reasoning did not consider the parser. Dropping 3.9 breaks no 3.9
+  install, because pip resolves to 0.3.1 there. Keeping 3.9 kept every user on a
+  range that allowed a vulnerable MuPDF.
+
+### Not changed, and why
+
+- The `<2` ceiling on PyMuPDF. PyMuPDF 2.x needs Python 3.11 and bundles layout
+  analysis. It also fixes hangs of `get_pixmap()` and `get_text()` on
+  particular PDFs (PyMuPDF #5082, a 1.28 regression, and #5125). NVD lists two
+  medium-severity MuPDF entries:
+  - CVE-2026-112036: a double free in `pdf-xref.c`, up to 1.28.5;
+  - CVE-2026-92413: a null dereference in `pdf_open_filter`.
+  Whether a released MuPDF contains either fix was not checked. Lifting the
+  ceiling waits for a comparison of the renders (`testing/PLANNED.md`, P14).
+- No 3.9 backport release (a 0.3.1.1 that pip on 3.9 would pick). Python 3.9
+  reached end of life on 2025-10-31. On 3.9, do not trust the header of a PDF
+  you did not make yourself.
+- The body text, `vote.py` and every decision and count.
+- `publish.yml` still publishes a tag without running the tests. That is the
+  next item (`testing/PLANNED.md`, P13).
+
 ## 0.3.1 - 2026-11-30
 
 A panel of outside models reviewed 0.3.0 as published; nine returned a review.

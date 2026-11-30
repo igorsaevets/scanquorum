@@ -10,7 +10,7 @@ Thanks for your interest. ScanQuorum detects invisible or mismatched text layers
 
 ## Dev setup
 
-Python 3.9 or newer (CI measures 3.9, 3.12, 3.14). Follow [INSTALL.md](./INSTALL.md) for system
+Python 3.10 or newer (CI measures 3.10, 3.12, 3.14). Follow [INSTALL.md](./INSTALL.md) for system
 prerequisites (Tesseract binary, ONNX weights cache), then:
 
 ```bash

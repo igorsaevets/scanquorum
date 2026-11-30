@@ -34,7 +34,9 @@ import subprocess
 
 VERSION = "1.0"
 
-MIN_PYTHON = (3, 9)
+# 3.10 since 0.3.2: on 3.9 pip cannot install a PyMuPDF whose MuPDF is outside the
+# CVE-2026-25556 / CVE-2026-3308 ranges (pyproject.toml has the details).
+MIN_PYTHON = (3, 10)
 
 # name -> (import name, pip name, why it is needed, is it required)
 PY_DEPS = [

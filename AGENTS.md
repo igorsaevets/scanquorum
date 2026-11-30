@@ -6,7 +6,7 @@ job. It is written to be executed, not interpreted.
 ## Do this
 
 ```bash
-# 1. Python 3.9+ (measured on 3.14.6)
+# 1. Python 3.10+ (measured on 3.14.6; 3.9 gets the older 0.3.1, see INSTALL.md)
 python --version
 
 # 2. Pinned dependencies
