@@ -219,7 +219,10 @@ produced this file, complete and confident, with fewer voters. That field and th
 warning are the only places it would show. Since 0.3.0 there is one floor under that: if fewer
 than two OCR engines load, `build` refuses with exit 2 and writes nothing, and with `--no-strict`
 it writes the file and exits 1 - a run with no second engine is the PDF's own text layer wearing this
-tool's header.
+tool's header. Since 0.3.1 that refusal comes before any engine runs, and `build` exits **0** for
+a full quorum, **1** when the file was written but the quorum is degraded, **2** when it refused
+and wrote nothing (an unknown engine, too few engines, an unreadable PDF), and **3** on an
+internal error.
 
 The four count fields **sum to `words`**, and the code asserts it. `unconfirmed` is also
 asserted to equal the number of entries in the file it names, so the sentence "listed in X" is

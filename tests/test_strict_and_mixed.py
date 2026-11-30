@@ -31,14 +31,80 @@
 # The first two tests below need no OCR engine and no network: they assert that
 # `build()` REFUSES, and the refusal happens before any engine runs. They belong
 # in every CI job. The rest skip without rapidocr.
+#
+# v0.3.1: `PreflightRotationAndExitCodes` runs the real pipeline on stand-in OCR
+# engines (`_fake_engine`), so it needs pymupdf and nothing else. A CI job that
+# sets SCANQUORUM_REQUIRE_ENGINES=1 turns every skip in this file into a
+# failure: `unittest` exits 0 on skips, so a job whose OCR install had failed
+# would otherwise report the engine tests green without running them.
 import io
+import os
 import sys
+import types
 import unittest
 import pathlib
 import tempfile
+import contextlib
+import importlib.machinery
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+REQUIRE_ENGINES = os.environ.get("SCANQUORUM_REQUIRE_ENGINES") == "1"
+
+
+def _skip_or_fail(tc, why):
+    if REQUIRE_ENGINES:
+        tc.fail("%s -- and SCANQUORUM_REQUIRE_ENGINES=1 says this job must not skip" % why)
+    tc.skipTest(why)
+
+
+def _fake_engine(name, misread=None, fail=False, peek=None):
+    """Register a stand-in OCR adapter as `scanquorum.engines.<name>`.
+
+    It reads every page perfectly: one line box per text line of the PDF layer,
+    in the coordinates of the page AS DISPLAYED -- what a real engine sees in a
+    rendered pixmap. A disagreement with the PDF layer can then only come from
+    the pipeline, never from recognition. `misread` swaps words, `fail` raises
+    inside run() the way a failed model download does, `peek` is called first.
+    """
+    mod = types.ModuleType("scanquorum.engines." + name)
+    mod.__spec__ = importlib.machinery.ModuleSpec(mod.__name__, None)
+    mod.GRANULARITY = "line"
+    mod.calls = []
+
+    def run(pdf, dpi=300, progress=None):
+        import pymupdf
+        mod.calls.append(str(pdf))
+        if peek:
+            peek()
+        if fail:
+            raise RuntimeError("model download failed (simulated)")
+        doc = pymupdf.open(str(pdf))
+        out = {}
+        for pi in range(doc.page_count):
+            pg = doc[pi]
+            lines = {}
+            for w in pg.get_text("words"):
+                r = pymupdf.Rect(w[:4]) * pg.rotation_matrix
+                lines.setdefault((w[5], w[6]), []).append((r, (misread or {}).get(w[4], w[4])))
+            boxes = []
+            for _, items in sorted(lines.items()):
+                u = pymupdf.Rect(items[0][0])
+                for r, _t in items[1:]:
+                    u |= r
+                boxes.append({"t": " ".join(t for _r, t in items), "s": 0.99,
+                              "b": [round(u.x0, 2), round(u.y0, 2), round(u.x1, 2), round(u.y1, 2)]})
+            out[str(pi)] = {"boxes": boxes}
+            if progress:
+                progress(pi + 1, doc.page_count, name)
+        doc.close()
+        return out
+
+    mod.run = run
+    sys.modules[mod.__name__] = mod
+    return mod
 
 
 def _font(size):
@@ -186,7 +252,8 @@ class RefusesWithoutQuorum(unittest.TestCase):
         unconfirmed, the emission loop did not add them to the index, and the
         closing `assert unconf_n == len(unconf)` would have fired at the end of
         a long run with a message about an index rather than about a rule."""
-        from scanquorum.build import classify, UNCONFIRMED, EXACT, SUBSTANCE, RULED
+        from scanquorum.build import (classify, UNCONFIRMED, EXACT, SUBSTANCE, RULED,
+                                      ScanQuorumInternalError)
         self.assertEqual(classify("EMPTY"), UNCONFIRMED)
         self.assertEqual(classify("VOTE1/3"), UNCONFIRMED)
         self.assertEqual(classify("VOTE1/3|NO_LAYER"), UNCONFIRMED)
@@ -194,7 +261,9 @@ class RefusesWithoutQuorum(unittest.TestCase):
         self.assertEqual(classify("VOTE2/3|NO_LAYER"), EXACT)
         self.assertEqual(classify("SEP="), SUBSTANCE)
         self.assertEqual(classify("PATTERN|NO_LAYER"), RULED)
-        with self.assertRaises(SystemExit):
+        # v0.3.1: an Exception, no longer SystemExit, which ends a host process
+        # and gets past `except Exception`.
+        with self.assertRaises(ScanQuorumInternalError):
             classify("SOMETHING_NOBODY_DECIDED_ABOUT")
 
     def test_orphan_boxes_does_not_re_emit_a_box_that_lost_its_words(self):
@@ -237,13 +306,186 @@ class RefusesWithoutQuorum(unittest.TestCase):
         self.assertEqual(_orphan_boxes(frame, {0: [0], 1: [1]}), [])
 
 
+SENT = "ROTATED PAGE SAMPLE TEXT"
+
+
+class PreflightRotationAndExitCodes(unittest.TestCase):
+    """v0.3.1. Each case failed on 0.3.0; the release panel found all of them."""
+
+    def setUp(self):
+        try:
+            import pymupdf  # noqa: F401
+        except ImportError:
+            _skip_or_fail(self, "pymupdf not installed")
+        self.fakes = []
+
+    def tearDown(self):
+        for n in self.fakes:
+            sys.modules.pop("scanquorum.engines." + n, None)
+
+    def fake(self, name, **kw):
+        self.fakes.append(name)
+        return _fake_engine(name, **kw)
+
+    def pdf(self, td, rotate=0, name="r.pdf"):
+        import pymupdf
+        doc = pymupdf.open()
+        pg = doc.new_page(width=612, height=792)
+        pg.insert_text((72, 100), SENT, fontsize=20, fontname="helv")
+        if rotate:
+            pg.set_rotation(rotate)
+        p = pathlib.Path(td) / name
+        doc.save(str(p))
+        doc.close()
+        return p
+
+    def quiet(self, fn, *a, **kw):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return fn(*a, **kw)
+
+    def test_a_rotated_page_is_read_once_and_confirmed(self):
+        # 0.3.0: PDF words in unrotated space, OCR boxes in displayed space. On
+        # /Rotate 90 or 270 no word fell in any box, every OCR line became an
+        # "orphan", and the sentence was emitted twice (words 5, agreed 1).
+        from scanquorum.build import build
+        import pymupdf
+        self.fake("fake_a")
+        self.fake("fake_b")
+        for rot in (0, 90, 180, 270):
+            with tempfile.TemporaryDirectory() as td:
+                p = self.pdf(td, rotate=rot)
+                hdr = self.quiet(build, str(p), engines=("fake_a", "fake_b"), dpi=72, out_dir=td)
+                md = (pathlib.Path(td) / "r.md").read_text(encoding="utf-8")
+                self.assertEqual(md.count("SAMPLE"), 1, "rotation %d: %r" % (rot, md[-300:]))
+                self.assertEqual((hdr["words"], hdr["agreed_exactly"],
+                                  hdr["recovered_lines_not_in_pdf_layer"]), (4, 4, 0),
+                                 "rotation %d" % rot)
+                # every bbox in the evidence is in the space of the page as displayed
+                with pymupdf.open(str(p)) as d:
+                    shown = d[0].rect
+                import json
+                for r in json.loads((pathlib.Path(td) / "r.evidence.json").read_text("utf-8")):
+                    self.assertTrue(pymupdf.Rect(r["bbox"]) in shown + (-1, -1, 1, 1),
+                                    "rotation %d: %r outside %r" % (rot, r["bbox"], shown))
+
+    def test_an_unknown_name_is_refused_before_any_engine_runs(self):
+        from scanquorum.build import build, ScanQuorumUnknownEngine
+        a = self.fake("fake_a")
+        self.fake("fake_b")
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "out"
+            with self.assertRaises(ScanQuorumUnknownEngine):
+                self.quiet(build, str(self.pdf(td)), engines=("fake_a", "fake_b", "tesserct"),
+                           out_dir=str(out))
+            self.assertEqual(a.calls, [], "an engine ran before the refusal")
+            self.assertFalse(out.exists(), "the refusal created the output directory")
+
+    def test_one_engine_is_refused_before_it_runs(self):
+        from scanquorum.build import build, ScanQuorumInsufficientEngines
+        a = self.fake("fake_a")
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "out"
+            for engines in (("fake_a",), ("fake_a", "fake_a")):
+                with self.assertRaises(ScanQuorumInsufficientEngines):
+                    self.quiet(build, str(self.pdf(td)), engines=engines, out_dir=str(out))
+            self.assertEqual(a.calls, [])
+            self.assertFalse(out.exists())
+
+    def test_an_engine_that_fails_while_running_leaves_nothing_behind(self):
+        # The one refusal that must come after OCR: the adapter imported, then
+        # failed. The engine that did run wrote a progress file; it must go.
+        from scanquorum.build import build, ScanQuorumInsufficientEngines
+        self.fake("fake_a")
+        self.fake("fake_b", fail=True)
+        with tempfile.TemporaryDirectory() as td:
+            p = self.pdf(td)
+            out = pathlib.Path(td) / "out"
+            with self.assertRaises(ScanQuorumInsufficientEngines):
+                self.quiet(build, str(p), engines=("fake_a", "fake_b"), out_dir=str(out))
+            self.assertFalse(out.exists(), "left behind: %r" % (
+                sorted(f.name for f in out.iterdir()) if out.exists() else None))
+            out.mkdir()
+            (out / "keep.txt").write_text("not ours")
+            with self.assertRaises(ScanQuorumInsufficientEngines):
+                self.quiet(build, str(p), engines=("fake_a", "fake_b"), out_dir=str(out))
+            self.assertEqual(sorted(f.name for f in out.iterdir()), ["keep.txt"])
+
+    def test_progress_says_finished_only_after_the_outputs_exist(self):
+        from scanquorum.build import build
+        import json
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            pj = pathlib.Path(td) / "r.progress.json"
+            self.fake("fake_a")
+            self.fake("fake_b", peek=lambda: seen.append(
+                json.loads(pj.read_text("utf-8"))["finished"] if pj.exists() else None))
+            self.quiet(build, str(self.pdf(td)), engines=("fake_a", "fake_b"), out_dir=td)
+            self.assertEqual(seen, [False], "the first engine's last page claimed the run finished")
+            self.assertTrue(json.loads(pj.read_text("utf-8"))["finished"])
+            self.assertTrue((pathlib.Path(td) / "r.md").exists())
+
+    def test_the_body_line_does_not_call_a_correlated_pair_independent(self):
+        from scanquorum import build as B
+        self.fake("fake_a", misread={"SAMPLE": "SAMPIE"})
+        self.fake("fake_b", misread={"SAMPLE": "SAMPIE"})
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(B, "CORRELATED_GROUPS", [{"fake_a", "fake_b"}]):
+            hdr = self.quiet(B.build, str(self.pdf(td)), engines=("fake_a", "fake_b"), out_dir=td)
+            weak = hdr["agreed_exactly_from_correlated_voters_only"]
+            self.assertGreaterEqual(weak, 1, "fixture did not produce a correlated-only row")
+            md = (pathlib.Path(td) / "r.md").read_text(encoding="utf-8")
+            n = hdr["words"] - hdr["agreed_exactly"] + weak
+            self.assertIn("> **%d of the %d words below" % (n, hdr["words"]), md)
+            self.assertIn("%d were agreed only by voters that share a text detector" % weak, md)
+
+    def test_exit_codes_of_the_command_line(self):
+        from scanquorum import build as B
+        self.fake("fake_a")
+        self.fake("fake_b")
+        with tempfile.TemporaryDirectory() as td:
+            p = str(self.pdf(td))
+
+            def rc(*args):
+                return self.quiet(B.main, list(args))
+            self.assertEqual(rc(p, "--engines", "fake_a, fake_b", "--out-dir", td), 0,
+                             "a space after the comma was an unknown engine")
+            self.assertEqual(rc(p, "--engines", "fake_a,fake_b,tesserct", "--no-strict",
+                                "--out-dir", td), 1, "a skipped unknown engine exited 0")
+            self.assertEqual(rc(str(pathlib.Path(td) / "missing.pdf"), "--engines",
+                                "fake_a,fake_b"), 2, "an unreadable PDF")
+            self.assertEqual(rc(p, "--engines", "fake_a,fake_b", "--lexicon",
+                                str(pathlib.Path(td) / "missing.json")), 2, "an unreadable lexicon")
+            with mock.patch.object(B, "classify", side_effect=B.ScanQuorumInternalError("x")):
+                self.assertEqual(rc(p, "--engines", "fake_a,fake_b", "--out-dir", td), 3)
+
+    def test_names_are_resolved_by_module_not_by_error_message(self):
+        from scanquorum.build import resolve_engines
+        self.fake("fake_a")
+        mods, missing, unknown = resolve_engines(("..build", " fake_a", "tesserct", "fake_a", "fake_a"))
+        self.assertEqual(list(mods), ["fake_a"])
+        self.assertEqual([n for n, _ in unknown], ["..build", " fake_a", "tesserct"])
+        self.assertEqual(missing, [])
+        with self.assertRaises(TypeError):
+            resolve_engines(("fake_a", None))
+
+    def test_the_package_exports_one_refusal_base(self):
+        import scanquorum
+        from scanquorum import build as B
+        self.assertIs(scanquorum.ScanQuorumRefusal, B.ScanQuorumRefusal)
+        for cls, also in ((B.ScanQuorumUnknownEngine, ValueError),
+                          (B.ScanQuorumInsufficientEngines, RuntimeError),
+                          (B.ScanQuorumUnreadableInput, ValueError)):
+            self.assertTrue(issubclass(cls, B.ScanQuorumRefusal) and issubclass(cls, also), cls)
+        self.assertFalse(issubclass(B.ScanQuorumInternalError, B.ScanQuorumRefusal))
+
+
 class MixedAndBlankPages(unittest.TestCase):
     def _require(self, *modules):
         for m in modules:
             try:
                 __import__(m)
             except ImportError:
-                self.skipTest("%s not installed" % m)
+                _skip_or_fail(self, "%s not installed" % m)
 
     def test_a_stamped_scan_emits_the_letter_not_only_the_stamp(self):
         self._require("PIL", "pymupdf", "rapidocr", "onnxruntime")

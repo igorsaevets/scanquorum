@@ -47,7 +47,9 @@ python tests/test_vote_parity.py && python tests/test_safety.py && python tests/
    well-formed either way. This is the single easiest way to produce a result that looks fine
    and is not. Since 0.3.0 there is one floor: with fewer than two OCR engines `build`
    refuses with exit 2 and writes nothing (`ScanQuorumInsufficientEngines`); with
-   `--no-strict` it writes the file and exits 1.
+   `--no-strict` it writes the file and exits 1. Since 0.3.1 the refusal comes before any
+   OCR runs. `build` exit codes: **0** full quorum, **1** written but degraded, **2**
+   refused and nothing written, **3** internal error - never treat 2 or 3 as a result.
 
 3. **RapidOCR downloads its weights on first use.** Installing offline succeeds and then
    reads nothing. `doctor` runs each engine on a generated page and checks it reads back the

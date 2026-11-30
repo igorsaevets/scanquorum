@@ -1,5 +1,112 @@
 # Changelog
 
+## 0.3.1 - 2026-11-30
+
+A panel of outside models reviewed 0.3.0 as published; nine returned a review.
+Its headline promise - a refusal writes nothing - was false, and the one
+reviewer that ran the code found a regression 0.3.0 introduced. Every finding
+fixed below was re-run here first, and every new test fails on 0.3.0.
+
+### A rotated page was emitted twice (regression in 0.3.0)
+
+PyMuPDF returns `get_text()` coordinates for the UNROTATED page; every OCR
+adapter reads a rendered pixmap, which is the page as displayed. On a page with
+`/Rotate 90` or `270` no PDF word fell inside any OCR box. Up to 0.2.2 that
+meant OCR never confirmed a word on such a page. 0.3.0's orphan-line recovery
+then took every OCR line there for text the layer lacked and emitted it again.
+MEASURED on 0.3.0, one line rotated by 90 or 270, two RapidOCR engines: the
+sentence twice in the body, `words` 5 for four words, `agreed_exactly` 1.
+
+PDF words are now mapped into the displayed page (`page.rotation_matrix`)
+before they are compared with anything: the same page gives the sentence once,
+`words` 4, `agreed_exactly` 4. Unrotated pages take the same path as before.
+Every bbox in the evidence of a rotated page is now in display space. Word rows
+used to be in the unrotated one, which is also why `verify_ai` cropped the wrong
+region for them: `get_pixmap(clip=)` reads display space (measured).
+
+### "Nothing was written" was false
+
+0.3.0 imported each engine and ran its OCR in one loop, and refused only after
+it. `--engines rapidocr_multi,tesserct` read the whole document, wrote
+`<stem>.progress.json` with `"finished": true`, then exited 2 saying nothing
+was written. All nine reviews found it.
+
+- Engines are resolved (imported, not run) first. An unknown name, or fewer than
+  two engines that import, is refused before the PDF is opened, a directory is
+  created or any OCR runs.
+- An engine that imports and then fails while running (its model cannot be
+  downloaded) still ends in a refusal after the others have run. That path now
+  removes the progress file it wrote, and the output directory if it made it.
+- An unknown name is decided by whether the adapter module exists, no longer by
+  reading the ImportError's `name`. A name listed twice counts once; a name that
+  is not a string is a `TypeError`.
+- `"finished": true` in the progress file now means the output files exist. In
+  0.3.0 the first engine to finish its pages wrote it before the next one began.
+
+### Exit codes
+
+- A PDF that cannot be opened (missing, damaged, encrypted) and a `--lexicon`
+  that cannot be read are refusals: exit 2 and one line. 0.3.0 left both as
+  tracebacks with exit 1, the code that promises a written file.
+- New: exit 3, an internal error - a bug, not the input; the traceback is
+  printed. `classify()` raised `SystemExit` from library code, and the two
+  integrity checks were `assert`s, which `python -O` removes. Both now raise
+  `ScanQuorumInternalError`.
+- `--no-strict` with an unknown engine name exits 1: the file was written, but
+  not by the voters asked for. 0.3.0 exited 0 when two other engines voted.
+- `--engines "rapidocr_multi, rapidocr_en"` - a space after the comma - was an
+  unknown engine and a refusal. Names are stripped.
+
+`build` now exits 0 for a full quorum, 1 when the file was written but the
+quorum is degraded, 2 when it refused and wrote nothing, 3 on an internal error.
+
+### Smaller
+
+- Every refusal derives from `ScanQuorumRefusal`, and the exception classes are
+  importable from `scanquorum` itself.
+- The PDF is closed on every way out of `build()`, not only on success. On
+  Windows an open handle locks the file; this release's own test found it when
+  its temporary directory could not be deleted after an internal error.
+- The line at the top of the body said "N words were NOT read identically by two
+  independent OCR engines" and counted the rows only the RapidOCR pair agreed on
+  as independent. 0.3.0 corrected the header for that, not the body. The body
+  line now counts them and names them; it is unchanged when there are none.
+- The `doctor` CI job sets `SCANQUORUM_REQUIRE_ENGINES=1`, which turns a skipped
+  engine test into a failure: `unittest` exits 0 on skips.
+
+### Corrections to the 0.3.0 entry
+
+- "All three are governed by `strict=True`": the `TypeError` for a string
+  `engines=` is not. It is raised in every mode.
+- "three assert that `build()` REFUSES before any engine runs": true for those
+  three cases only. Any engine that could load had already run.
+- "matching the convention `doctor` already uses": the codes mean the same, the
+  thresholds do not. `doctor` counts independent opinions; `build` exit 1 counts
+  engines that voted. Without Tesseract `doctor` exits 1 and `build` exits 0; the
+  header's `agreed_exactly_from_correlated_voters_only` says how much of the
+  agreement is the RapidOCR pair alone.
+- The CI comment's "first seen 2026-11-30" is UTC. In the maintainer's time zone
+  it was still 2026-11-29, the release date.
+
+### Not changed, and why
+
+- Python 3.9 stays supported. Seven reviews said drop it, two said keep it;
+  dropping it changes `requires-python`, which is not a patch-release change.
+- `build` exiting 1 when only correlated voters agreed, to match `doctor`, would
+  change the exit code of the commonest install. Left for a minor release.
+- Two orphan boxes that overlap each other are both emitted, and text inside a
+  graphic on a born-digital page is recovered as a line. Neither has been
+  measured on a real document yet.
+
+### Tested
+
+- `tests/test_strict_and_mixed.py`: 19 cases, 10 + 9 new. The new ones run the
+  real pipeline on stand-in OCR engines that read the PDF layer perfectly in
+  display coordinates, so they need pymupdf and no OCR. Against 0.3.0 all nine
+  fail (6 failures, 3 errors); here all 19 pass with skips turned into failures.
+- `tests/test_safety.py`: a case for the 0.3.0 `_parse_choice` fix, which had
+  none - an index, 71 spaces, then text on the same line.
+
 ## 0.3.0 - 2026-11-29
 
 Written and measured 2026-08-18, released 2026-11-29; the dates inside this entry

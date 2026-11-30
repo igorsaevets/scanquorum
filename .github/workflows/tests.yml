@@ -27,7 +27,8 @@ jobs:
         python: ["3.9", "3.12", "3.14"]
         # ubuntu-latest became Ubuntu 26.04, for which setup-python has no 3.9 build
         # ("The version '3.9' with architecture 'x64' was not found for Ubuntu
-        # 26.04", first seen 2026-11-30). pyproject still says >=3.9, so the Linux
+        # 26.04", first seen 2026-11-30 UTC -- still 2026-11-29, the release date,
+        # in the maintainer's time zone). pyproject still says >=3.9, so the Linux
         # 3.9 leg moves to the newest image that has it instead of being dropped.
         exclude:
           - os: ubuntu-latest
@@ -106,5 +107,10 @@ jobs:
       - name: a pure scan still emits a body, and a stamped scan emits the letter
         run: python tests/test_purescan.py
 
+      # SCANQUORUM_REQUIRE_ENGINES turns every skip in this suite into a failure
+      # (v0.3.1): unittest exits 0 on skips, so a failed OCR install above would
+      # otherwise leave this step green with the engine tests never run.
       - name: strict mode refuses a run that is not a quorum
+        env:
+          SCANQUORUM_REQUIRE_ENGINES: "1"
         run: python tests/test_strict_and_mixed.py

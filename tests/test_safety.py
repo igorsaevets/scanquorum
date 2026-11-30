@@ -33,6 +33,11 @@ CASES = [
     ("The text reads 12-855", None, "🔴 transcribed instead of choosing"),
     ('The correct reading is "Matter of Blas".', None, "🔴 supplied a case name"),
     ("CHOICE: 12-855", None, "🔴 put TEXT where the index goes"),
+    # v0.3.1, from the 0.3.0 release panel: the 0.3.0 fix had no case. Up to 0.2.2
+    # the first line was cut to 80 characters BEFORE the `$`-anchored match, so an
+    # index, 71 spaces and then text on the same line matched as a clean choice.
+    ("CHOICE: 2" + " " * 71 + "transcribed: 12-855", None,
+     "🔴 index, padding, then text on the SAME line"),
     ("2", None, "bare number -- ambiguous, so refused"),
     ("I think it is option two.", None, "spelled the number out"),
 

@@ -3,7 +3,20 @@ engines agree, and show you the ones they do not.
 
 No language model is involved in transcription. See README.md.
 """
-__version__ = "0.3.0"
+__version__ = "0.3.1"
+
+# v0.3.1: the exceptions a caller of `build()` handles, importable from the
+# package itself. Lazy, so `import scanquorum` (and the replay suites, which
+# install nothing) does not load the pipeline.
+_EXPORTS = ("ScanQuorumRefusal", "ScanQuorumInsufficientEngines", "ScanQuorumUnknownEngine",
+            "ScanQuorumUnreadableInput", "ScanQuorumInternalError")
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        from . import build as _build
+        return getattr(_build, name)
+    raise AttributeError("module 'scanquorum' has no attribute %r" % name)
 
 # A Windows console defaults to a legacy code page (cp1251, cp866, cp1252...) and
 # raises UnicodeEncodeError the first time anything prints a character outside it.
