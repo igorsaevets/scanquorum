@@ -157,6 +157,28 @@ class RefusesWithoutQuorum(unittest.TestCase):
             # and it must list what WAS available, or the typo is unfixable
             self.assertIn("tesseract", str(cm.exception))
 
+    def test_a_cli_refusal_exits_2_and_writes_nothing(self):
+        """Refused is 'cannot run' (2), never 'ran but degraded' (1).
+
+        Found while preparing the 0.3.0 release: uncaught, a refusal was a
+        traceback and exit 1 -- the code that promises a written, degraded file --
+        so a pipeline reading exit codes would look for an output never made.
+        Both refusals are checked: a typo in an engine name, and an engine list
+        with no OCR engine in it at all.
+        """
+        try:
+            import pymupdf  # noqa: F401
+        except ImportError:
+            self.skipTest("pymupdf not installed")
+        from scanquorum import build as B
+        with tempfile.TemporaryDirectory() as td:
+            p = self._tiny_pdf(td)
+            for engines in ("tesserct", ","):
+                rc = B.main([str(p), "--engines", engines, "--out-dir", td])
+                self.assertEqual(rc, 2, "engines=%r" % engines)
+                self.assertFalse((pathlib.Path(td) / "tiny.md").exists(),
+                                 "a refusal wrote an output file (engines=%r)" % engines)
+
     def test_classify_is_total_and_sends_EMPTY_and_VOTE1_to_unconfirmed(self):
         """The two rules the old hand-written copy of this list did not append.
 

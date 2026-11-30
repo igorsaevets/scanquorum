@@ -68,6 +68,18 @@ printed. Nothing a program could read said anything at all.
 - Fewer than two OCR engines raises `ScanQuorumInsufficientEngines`.
 - All three are governed by `strict=True`, the new default. `strict=False` and
   `--no-strict` opt back into the old behaviour deliberately.
+- On the command line a refusal exits **2** with a one-line reason and writes
+  nothing - the code `doctor` uses for "cannot run". Left uncaught it was a
+  traceback and exit 1, the code for "written, but degraded", so a pipeline
+  reading exit codes would have gone looking for a file that was never made.
+  An unknown engine name now raises `ScanQuorumUnknownEngine`, a `ValueError`
+  subclass, so existing `except ValueError` code keeps working.
+
+**This is a breaking change** for anyone who calls `build()` with one OCR
+engine, or who relied on exit 0 from a run that had no quorum: that call now
+raises (or, on the command line, exits 2) instead of returning. Pass
+`strict=False` / `--no-strict` to keep the 0.2.x behaviour; the file then says
+in its header, and with exit 1, that it is not a quorum.
 
 ### Two crashes, both found by reading, both after the expensive part
 
@@ -105,6 +117,10 @@ everything and neither said so. Both `test_purescan.py` and the new
 `test_strict_and_mixed.py` are now steps in the `doctor` job, where
 requirements.txt provides a real OCR engine.
 
+The Linux leg for Python 3.9 now runs on `ubuntu-24.04`: `ubuntu-latest` moved
+to Ubuntu 26.04, for which `setup-python` has no 3.9 build, and the leg failed
+before running a test. Windows and macOS still test 3.9 on their latest images.
+
 ### Found by outside review of this very changeset, and fixed before release
 
 A fourteen-channel panel was given the patched `build.py` and asked to refute it.
@@ -141,9 +157,10 @@ one. Both are repaired above the line, not filed:
 
 ### Tested
 
-- `tests/test_strict_and_mixed.py`, new: nine cases. Six need no OCR engine at
+- `tests/test_strict_and_mixed.py`, new: ten cases. Seven need no OCR engine at
   all: three assert that `build()` REFUSES before any engine runs
-  (string-as-engines, path-as-engines, unknown engine name), one pins `classify`
+  (string-as-engines, path-as-engines, unknown engine name), one that the
+  command line refuses with exit 2 and writes nothing, one pins `classify`
   as total, and two pin the double-emission filter (`_orphan_boxes`, and
   `_union_cover` on the 30 % + 40 % geometry). Three need rapidocr: the
   stamped-scan fixture (a real text-layer header over a rasterised body, with

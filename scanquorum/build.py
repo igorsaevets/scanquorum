@@ -113,6 +113,15 @@ class ScanQuorumInsufficientEngines(RuntimeError):
     """
 
 
+class ScanQuorumUnknownEngine(ValueError):
+    """An engine NAME that has no adapter -- a typo, not a missing dependency.
+
+    A ValueError subclass so that callers catching ValueError keep working; its
+    own class so that `main()` can refuse it with exit 2 without also swallowing
+    every unrelated ValueError raised deep inside an OCR run.
+    """
+
+
 # The four buckets every decided word falls into. Module level rather than local
 # to `build()` because the emission loops must test membership with the SAME
 # function that later counts them -- see `classify` below.
@@ -424,7 +433,7 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
     for n, why in unknown:
         print("  🔴 NO SUCH ENGINE: %-16s %s" % (n, why))
     if unknown and strict:
-        raise ValueError(
+        raise ScanQuorumUnknownEngine(
             "unknown engine name(s): %s. Available adapters: %s. "
             "Nothing was written. Pass strict=False to run with the rest anyway."
             % (", ".join(n for n, _ in unknown), ", ".join(_available_engines())))
@@ -937,9 +946,17 @@ def main(argv=None):
                          "(exact v0.2.2 emission). See ORPHAN_MIN_COVER in build.py.")
     a = ap.parse_args(argv)
     lex = json.loads(pathlib.Path(a.lexicon).read_text(encoding="utf-8")) if a.lexicon else {}
-    hdr = build(a.pdf, engines=tuple(x for x in a.engines.split(",") if x), dpi=a.dpi,
-                out_dir=a.out_dir, lexicon=lex, heartbeat=a.heartbeat,
-                strict=a.strict, orphan_lines=a.orphan_lines)
+    # A refusal is "cannot run": exit 2, the code `doctor` uses for that state,
+    # and a message instead of a traceback. Left uncaught it exited 1 -- the code
+    # for "the file was written but the quorum is degraded" -- so a pipeline
+    # reading the exit code would go looking for an output that was never made.
+    try:
+        hdr = build(a.pdf, engines=tuple(x for x in a.engines.split(",") if x), dpi=a.dpi,
+                    out_dir=a.out_dir, lexicon=lex, heartbeat=a.heartbeat,
+                    strict=a.strict, orphan_lines=a.orphan_lines)
+    except (ScanQuorumInsufficientEngines, ScanQuorumUnknownEngine) as e:
+        print("\n  exit 2: refused, nothing was written.\n  %s" % e, file=sys.stderr)
+        return 2
     # 🔴 v0.3.0, from the same review that refuted the coverage metric. With
     # `--no-strict` the run completes, and until now it also exited 0 -- so a
     # pipeline that checks only the exit code could not tell a full quorum from

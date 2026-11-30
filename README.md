@@ -217,8 +217,8 @@ one opinion agreeing with itself, and the header says so instead of counting it 
 `engines_unavailable` is empty here. If an engine had failed to load, the run would still have
 produced this file, complete and confident, with fewer voters. That field and the console
 warning are the only places it would show. Since 0.3.0 there is one floor under that: if fewer
-than two OCR engines load, `build` refuses and writes nothing, and with `--no-strict` it writes
-the file and exits 1 - a run with no second engine is the PDF's own text layer wearing this
+than two OCR engines load, `build` refuses with exit 2 and writes nothing, and with `--no-strict`
+it writes the file and exits 1 - a run with no second engine is the PDF's own text layer wearing this
 tool's header.
 
 The four count fields **sum to `words`**, and the code asserts it. `unconfirmed` is also

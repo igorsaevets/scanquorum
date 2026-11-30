@@ -25,6 +25,16 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.9", "3.12", "3.14"]
+        # ubuntu-latest became Ubuntu 26.04, for which setup-python has no 3.9 build
+        # ("The version '3.9' with architecture 'x64' was not found for Ubuntu
+        # 26.04", first seen 2026-11-30). pyproject still says >=3.9, so the Linux
+        # 3.9 leg moves to the newest image that has it instead of being dropped.
+        exclude:
+          - os: ubuntu-latest
+            python: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python: "3.9"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v7
