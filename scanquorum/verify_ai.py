@@ -79,12 +79,21 @@ def _parse_choice(text, n_candidates):
     because the model does not get a vote on whether it obeys."""
     if not text or not text.strip():
         return None                       # a blank reply used to crash this
-    head = text.strip().splitlines()[0][:80]
+    # 🔴 v0.3.0. THE 80-CHARACTER TRUNCATION WAS INSIDE THE SAFETY CHECK.
+    # `head` used to be `...splitlines()[0][:80]` and the regex below is anchored
+    # to the END of it, so the cut could MANUFACTURE a match that the real reply
+    # does not have: a reply of 'CHOICE: 12' followed by 70 characters of
+    # anything truncates to 'CHOICE: 12' + padding and, if that padding is
+    # whitespace, satisfies `\s*$`. Truncating input before an end-anchored
+    # pattern can only ever turn a non-match into a match, which is the wrong
+    # direction for the one function in this file whose job is to refuse.
+    # The whole line is matched now; the truncation survives only for logging.
+    line = text.strip().splitlines()[0]
     # The number must be the WHOLE value, not the start of one. Without the
     # trailing guard, 'CHOICE: 12-855' -- a model putting the TEXT where the
     # index goes -- parses as index 12, and with twelve or more candidates that
     # silently selects one. The range check hid this while the lists were short.
-    m = re.match(r"\s*CHOICE\s*:?\s*(\d{1,3})\s*[.)]?\s*$", head, re.I)
+    m = re.fullmatch(r"\s*CHOICE\s*:?\s*(\d{1,3})\s*[.)]?\s*", line, re.I)
     if m:
         i = int(m.group(1))
         return i if 1 <= i <= n_candidates else None

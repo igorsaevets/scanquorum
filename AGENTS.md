@@ -45,7 +45,9 @@ python tests/test_vote_parity.py && python tests/test_safety.py && python tests/
 2. **A missing engine does not fail the run.** It degrades it. The console says so and the
    sidecar header lists `engines_unavailable`, but the `.md` output is complete and
    well-formed either way. This is the single easiest way to produce a result that looks fine
-   and is not.
+   and is not. Since 0.3.0 there is one floor: with fewer than two OCR engines `build`
+   refuses and writes nothing (`ScanQuorumInsufficientEngines`); with `--no-strict` it writes
+   the file and exits 1.
 
 3. **RapidOCR downloads its weights on first use.** Installing offline succeeds and then
    reads nothing. `doctor` runs each engine on a generated page and checks it reads back the

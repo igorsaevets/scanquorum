@@ -4,8 +4,8 @@
 # layer, the pipeline in build.py used to iterate the voting loop over
 # `pg.get_text("words") == []` and emit an .md with a valid YAML header and an
 # empty body. Every OCR engine had already produced boxes for the page; nothing
-# in the header said the emission was empty. Found on Igor's I-485 exhibit
-# corpus on 2026-08-17: five of five SCAN documents in the pilot were affected,
+# in the header said the emission was empty. Found on a private corpus of
+# scanned exhibits on 2026-08-17: five of five SCAN documents in the pilot were affected,
 # three of them still emitted 10-19 rows -- but only because a stamp had been
 # added to the PDF layer by the packaging tool, so the "OCR output" was the
 # stamp read three times, not the document read once.

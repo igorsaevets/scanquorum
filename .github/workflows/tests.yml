@@ -79,3 +79,22 @@ jobs:
 
       - name: the doctor's own test suite
         run: python tests/test_doctor.py
+
+      # 🔴 ADDED v0.3.0, and the reason is a finding about this file rather than
+      # about the code. `tests/test_purescan.py` -- the regression test written
+      # for the 0.2.2 bug, the one bug in this project's history that reached a
+      # user -- was in the repository and in NO job. It is the only suite written
+      # as a unittest.TestCase, so it is collected by `pytest` and invisible to a
+      # workflow that runs each suite as a script. Measured 2026-08-18:
+      # `pytest tests` collects 1 test of 6 files, and this workflow ran the
+      # other 5. Between them they covered everything and neither said so.
+      #
+      # It belongs in THIS job, not the replay matrix: it needs a real OCR
+      # engine, and requirements.txt installs rapidocr here. With Tesseract
+      # deliberately absent it runs on the two RapidOCR voters, which is exactly
+      # the degraded-but-legal configuration a new user has.
+      - name: a pure scan still emits a body, and a stamped scan emits the letter
+        run: python tests/test_purescan.py
+
+      - name: strict mode refuses a run that is not a quorum
+        run: python tests/test_strict_and_mixed.py

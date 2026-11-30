@@ -1,5 +1,157 @@
 # Changelog
 
+## 0.3.0 - 2026-11-29
+
+Written and measured 2026-08-18, released 2026-11-29; the dates inside this entry
+are the measurement dates.
+
+The 0.2.2 fix was correct and it was aimed at the wrong page. Plus two crashes
+found by reading, one safety check that truncated its own input, and a test that
+was in the repository and in no CI job.
+
+### The MIXED page - 0.2.2 missed the commonest scanned exhibit
+
+0.2.2 emits from OCR when `pg.get_text("words") == []`, i.e. when the page has
+no text whatsoever. The commonest scanned exhibit is not that page. It is a page
+with an exhibit stamp, a Bates number or a header in the PDF layer - five to
+twenty words - and the entire body of the document as one image underneath.
+There `words != []`, the pure-scan path never runs, the word-anchored path runs
+instead, and it can only emit text it has anchors for. So the .md contains the
+stamp and nothing else, while every engine's reading of the letter is discarded
+exactly as it was before 0.2.2. The bug survived its own fix, and it survived it
+silently: `pure_scan_pages` reads 0, which is true, and reassuring, and wrong.
+
+MEASURED on a private three-page scanned letter (it cannot be redistributed,
+so it is not in `samples/`) - characters of body text in the emitted .md:
+
+| | body characters |
+|---|---:|
+| the PDF's own text layer | 1387 |
+| ScanQuorum 0.2.2 | 1778 |
+| **ScanQuorum 0.3.0** | **4999** |
+| Adobe Acrobat OCR, same file | 5553 |
+
+and in the header: `words` 235 -> 295, `agreed_exactly` 188 -> 245.
+
+**The fix adds no threshold.** A threshold would have to guess what "too few
+words" means. It uses structure the pipeline already computes: `layout.assign()`
+gives each PDF word to exactly one OCR line box, so a box that owns NO word is,
+by construction, a line the engines read and the PDF layer does not have. Those
+boxes go through the same line-level `vote.decide` cascade the pure-scan path
+uses, and carry the same `|NO_LAYER` tag.
+
+The hazard is double emission, and it is the bug `layout.assign` was written to
+kill: where two detections overlap, the loser owns nothing and would be emitted
+a second time ("On On On November November November", one document inflated
+1.29x). A box is therefore skipped when `ORPHAN_MIN_COVER` (0.50) of its area is
+already covered by boxes that did own words.
+
+- New header fields `mixed_pages_with_recovered_lines` and
+  `recovered_lines_not_in_pdf_layer`. Zero on a document you know is scanned
+  means the repair did not fire and what you are reading is the stamp.
+- `--no-orphan-lines` / `orphan_lines=False` reproduces the exact 0.2.2 emission.
+
+### Fewer than two engines is now an error, not a warning
+
+`build(pdf, "D:\\some\\path")` - a caller passing a path where `engines=` was
+expected - used to run to completion and return a normal result dict. A string
+is iterable, so every CHARACTER of the path was tried as an engine name, every
+import failed, every failure was swallowed, and the run finished with
+`pdf_layer` as its only voter: 235 words, 0 agreed, 235 unconfirmed, exit 0.
+The output was `page.get_text()` wearing this tool's header. A warning was
+printed. Nothing a program could read said anything at all.
+
+- `engines=` receiving a `str`/`bytes` raises `TypeError` naming the fix.
+- An unknown engine NAME (a typo) is separated from "the adapter is present and
+  its dependency is not". The first is the caller's error and is fatal; the
+  second is a fact about the machine and is tolerated, as before.
+- Fewer than two OCR engines raises `ScanQuorumInsufficientEngines`.
+- All three are governed by `strict=True`, the new default. `strict=False` and
+  `--no-strict` opt back into the old behaviour deliberately.
+
+### Two crashes, both found by reading, both after the expensive part
+
+- **A blank page killed the header.** `frames_used[frame_engine] += 1` ran even
+  when `frame_engine` was None - a blank verso, a separator sheet, a full-page
+  photograph no engine boxed. That put a None key in the dict, and the header's
+  `max(sorted(frames_used.items()), ...)` then compared None with a string:
+  `TypeError`. It needed a document with both a blank page and a non-blank one,
+  which is every scanned exhibit with a blank back, and it fired after all the
+  OCR had been paid for. New header field `pages_without_ocr` counts them.
+- **Two definitions of "unconfirmed" had drifted apart.** `classify()` sends
+  `EMPTY` and `VOTE1/n` to the unconfirmed bucket; the emission loops decided
+  what to put in the unconfirmed INDEX from a second, hand-written copy of that
+  rule list, which listed neither. The symptom would not have been a wrong index
+  - it would have been the closing `assert unconf_n == len(unconf)` failing at
+  the end of a long run, with a message about an index rather than about a rule.
+  `classify` moved to module level and both loops now call it. One definition.
+
+### verify_ai: the safety check truncated its own input
+
+`_parse_choice` matched an end-anchored pattern against `splitlines()[0][:80]`.
+Truncating input before a `$` anchor can only ever turn a non-match into a
+match - the wrong direction for the one function in this project whose entire
+job is to refuse. A reply of `CHOICE: 12` followed by 70 characters of
+whitespace truncates to something `\s*$` accepts. Now `re.fullmatch` against the
+whole first line.
+
+### The regression test for the 0.2.2 bug was in no CI job
+
+`tests/test_purescan.py` is the only suite written as a `unittest.TestCase`, so
+`pytest` collects it and a workflow that runs each suite as a script does not.
+Measured 2026-08-18: `pytest tests` collected 1 test of 6 files, and
+`.github/workflows/tests.yml` ran the other 5. Between them they covered
+everything and neither said so. Both `test_purescan.py` and the new
+`test_strict_and_mixed.py` are now steps in the `doctor` job, where
+requirements.txt provides a real OCR engine.
+
+### Found by outside review of this very changeset, and fixed before release
+
+A fourteen-channel panel was given the patched `build.py` and asked to refute it.
+Two channels independently returned the same defect, and one returned a sharper
+one. Both are repaired above the line, not filed:
+
+- **The double-emission filter did not implement the hazard it names.**
+  `_orphan_boxes` took the MAXIMUM overlap against ONE owned box. Two owned
+  boxes covering 30 % and 40 % of disjoint halves of an orphan account for 70 %
+  of it, while `max` sees 0.40, calls that "mostly uncovered" and emits the
+  orphan anyway -- reintroducing exactly the duplication `layout.assign` exists
+  to stop. Replaced with `_union_cover`, an exact union area by coordinate
+  compression. A unit test now pins the 30 %+40 % geometry that the original
+  single-overlap test could not fail.
+- **The header sentence said "independent" and the number in front of it did not
+  mean that.** `agreed_exactly` counts every row two OCR engines agreed on; on
+  the commonest install those two are the RapidOCR pair, which shares a text
+  detector. The qualification existed only as
+  `agreed_exactly_from_correlated_voters_only`, a separate field. MEASURED on
+  the same letter across this change: that field went 4 -> 31 while `agreed_exactly` went
+  188 -> 245, so 27 of the 57 newly "confirmed" rows -- nearly half -- are one
+  detector agreeing with itself. The warning now carries the qualification in
+  the same sentence. This is the project's own signature defect and it had been
+  reintroduced by the fix for another instance of it.
+- `engines_unknown_name` added to the header: under `strict=False` an unknown
+  engine name was printed and then dropped, appearing in no field a machine
+  could read.
+- The orphan NOTE now states that recovered records are whole LINES counted in a
+  field called `words`, so a rate computed from the header mixes two granularities.
+- `main()` returns exit code 1 when fewer than two OCR engines voted, matching
+  the convention `doctor` already uses (0 = full quorum, 1 = runs but degraded).
+  Previously `--no-strict` produced a degraded run and exit 0, so a pipeline
+  checking only the exit code could not tell the two apart.
+
+### Tested
+
+- `tests/test_strict_and_mixed.py`, new: nine cases. Six need no OCR engine at
+  all: three assert that `build()` REFUSES before any engine runs
+  (string-as-engines, path-as-engines, unknown engine name), one pins `classify`
+  as total, and two pin the double-emission filter (`_orphan_boxes`, and
+  `_union_cover` on the 30 % + 40 % geometry). Three need rapidocr: the
+  stamped-scan fixture (a real text-layer header over a rasterised body, with
+  both halves of that shape asserted before the run), the blank-page fixture,
+  and one engine refused while two make a quorum.
+- All six existing suites re-run green at this commit: vote parity (11,780
+  candidate sets), safety, gold set, risk-coverage, doctor, pure scan.
+
 ## 0.2.2 - 2026-08-17
 
 A silent-failure bug found while using this tool on a corpus it was not built
@@ -16,11 +168,10 @@ count only exists relative to what was emitted, and nothing was), and an
 empty body. Every OCR engine has already run to completion and its boxes are
 thrown away.
 
-Found on Igor Saevets' I-485 exhibit corpus on 2026-08-17. Five of five
-pilot SCAN documents (`EAD.pdf`, `SSN.pdf`, `SEVIS Records.pdf`, `B-01
-Passport.pdf`, `Donation screenshot.pdf`) came back with 0 emitted rows from
-the OCR half of the pipeline. Three of the five still emitted 10-19 rows,
-but only because a `Exhibit D-02 - SEVIS Records` stamp had been added to
+Found on a private corpus of scanned exhibits on 2026-08-17. Five of five
+pilot SCAN documents (four scanned papers and one screenshot) came back with
+0 emitted rows from the OCR half of the pipeline. Three of the five still
+emitted 10-19 rows, but only because an exhibit stamp had been added to
 the PDF layer by the packaging tool -- so the "OCR output" was that one stamp
 line read three times, not the document read once. If the stamps had not
 been there, the count would have been zero for all five.
@@ -80,7 +231,7 @@ document there had a text layer.
   reports them (Tesseract does) and vote per-word inside each line, but that
   is a design change, not a bug fix, and the coarser SEP/NUM behaviour is
   reported honestly here rather than hidden.
-- The mixed case -- a page with a partial text layer, e.g. the stamped SEVIS
+- The mixed case -- a page with a partial text layer, e.g. the stamped
   document above -- still runs the word-anchored path and misses whatever is
   in the image but not in the layer. This is a separate problem (MIXED, not
   SCAN, in the classifier) and would need a different fix: emitting from both

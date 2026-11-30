@@ -33,14 +33,14 @@ from . import __version__
 # Module version, bumped when this file's behaviour changes. Distinct from the
 # package version above on purpose: the sidecar header records both, so a reader
 # who finds an odd number can tell whether the pipeline or the packaging moved.
-VERSION = "1.2"
+VERSION = "1.3"
 
 # When the PDF has no text layer at all (`pg.get_text("words") == []`), the
 # word-anchored voting path below has nothing to iterate: `owner` is empty,
 # every `for bi in order` loop does zero work, and the .md file comes back
 # with a valid YAML header and an empty body while every OCR engine sits on
-# a full page of boxes it has already read. Found on Igor's I-485 exhibit
-# corpus on 2026-08-17: 5 of 5 pilot pure-scan documents emitted 0 rows,
+# a full page of boxes it has already read. Found on a private corpus of
+# scanned exhibits on 2026-08-17: 5 of 5 pilot pure-scan documents emitted 0 rows,
 # and 3 of them still emitted 10-19 rows -- but only because a stamp had been
 # ADDED to the PDF layer by the packaging tool, so the "OCR output" was the
 # stamp read three times, not the document read once. See CHANGELOG.md 0.2.2.
@@ -61,6 +61,96 @@ PURE_SCAN_IOU_THR = 0.30
 # which one it was is written into the sidecar header.
 FRAME_PREFERENCE = ("rapidocr_en", "rapidocr_multi", "tesseract")
 
+# 🔴 v0.3.0. THE PURE-SCAN FIX OF v0.2.2 WAS TESTED ON THE WRONG SHAPE OF PAGE.
+# It fires only when `pg.get_text("words") == []`, i.e. when the page has NO text
+# at all. The commonest scanned exhibit is not that page. It is a page with a
+# stamp, an exhibit label or a Bates number in the PDF layer -- 5 to 20 words --
+# and the entire body of the document as one image underneath.
+#
+# On such a page `words != []`, so the pure-scan path never runs; the word path
+# runs instead and emits ONLY the label, because the label is the only thing it
+# has anchors for. Every OCR engine has read the letter underneath and its boxes
+# are discarded exactly as they were before v0.2.2. The bug survived its own fix.
+#
+# MEASURED on a private three-page scanned letter, 2026-08-17: pages 1-2 carry
+# a 152-character exhibit header and
+# a ~200 KB image of the letter. ScanQuorum v0.2.2 emitted 235 words, all of them
+# the header repeated; `pure_scan_pages` was 0. Adobe Acrobat's OCR extracted
+# 1830 + 2640 characters from the same two pages.
+#
+# The repair does not add a threshold, because a threshold would have to guess
+# what "too few words" means. It uses the structure that is already computed:
+# `layout.assign()` maps each PDF word to exactly one OCR line box, so a frame
+# box that ends up owning NO word is, by construction, a line the OCR engines
+# read and the PDF layer does not have. Those boxes -- and only those -- are put
+# through the same line-level vote the pure-scan path uses.
+#
+# The one hazard is double emission: `assign()` gives a word to the nearest line
+# box only, so where two OCR detections overlap, the loser owns nothing and would
+# be emitted a second time as an "orphan". A box is therefore skipped when this
+# much of its area is already covered by boxes that did own words.
+ORPHAN_MIN_COVER = 0.50
+
+
+class ScanQuorumInsufficientEngines(RuntimeError):
+    """Not enough independent OCR engines loaded to form a quorum.
+
+    🔴 v0.3.0. This used to be a printed warning and nothing else: `build()`
+    carried on with whatever loaded, returned exit status 0 and a normal result
+    dict, and the caller had no programmatic way to tell an ensemble result from
+    a bare copy of the PDF's own text layer.
+
+    MEASURED, 2026-08-17: a caller passed a PATH where `engines=` was expected.
+    A string is iterable, so every character of the path was tried
+    as an engine name, each one failed to import, all failures were swallowed, and
+    the run completed with `pdf_layer` as the only voter -- 235 words, 0 agreed,
+    235 unconfirmed, exit 0. The output was `page.get_text()` wearing a quorum
+    tool's header.
+
+    A tool whose entire claim is "it reports what it could not do" must not
+    degrade quietly to the thing it exists to replace. Pass `strict=False` to opt
+    back into the old behaviour deliberately.
+    """
+
+
+# The four buckets every decided word falls into. Module level rather than local
+# to `build()` because the emission loops must test membership with the SAME
+# function that later counts them -- see `classify` below.
+EXACT, SUBSTANCE, RULED, UNCONFIRMED = "exact", "substance", "ruled", "unconfirmed"
+
+
+def classify(rule):
+    """Total by construction. An unrecognised rule raises rather than landing
+    in a bucket -- the previous version's failure was a rule quietly falling on
+    the flattering side of the line, so silence is the thing to forbid.
+
+    🔴 v0.3.0 MOVED THIS OUT OF `build()`. It used to be a closure defined AFTER
+    the page loop, while the loop decided what to put in the unconfirmed index
+    with a hand-written copy of the same rule list. The two lists disagreed: this
+    function sends `EMPTY` and `VOTE1/n` to UNCONFIRMED, the loop's copy did not
+    append either of them. Any document that produced one would have run every
+    engine to completion and then died on the closing
+    `assert unconf_n == len(unconf)` -- after the expensive part, with a message
+    about an index rather than about the rule. One definition, used by both.
+    """
+    base = rule.split("|")[0]
+    if base.startswith("VOTE"):
+        try:
+            k = int(base[4:].split("/")[0])          # "VOTE3/4" -> 3
+        except ValueError:
+            raise SystemExit("unparseable VOTE rule %r -- refusing to count it" % rule)
+        return EXACT if k >= 2 else UNCONFIRMED      # k == 1 is not a quorum
+    if base in ("SEP", "SEP=", "NUM"):
+        return SUBSTANCE
+    if base in ("LEX", "PATTERN"):
+        return RULED
+    if base in ("DISPUTED", "MEDOID_FLAG", "ONLY_ONE", "EMPTY"):
+        return UNCONFIRMED
+    raise SystemExit(
+        "UNKNOWN RULE %r in the evidence. Add it to classify() in build.py and decide "
+        "deliberately which bucket it belongs to. Refusing to guess -- guessing here is "
+        "how the header came to overstate by eleven points." % rule)
+
 
 def _sha256(p):
     h = hashlib.sha256()
@@ -70,26 +160,143 @@ def _sha256(p):
     return h.hexdigest()
 
 
-def load_engines(names, pdf, dpi, progress):
-    """Return {engine_name: {page: {"boxes": [{"t":text,"b":bbox,"s":conf}]}}}.
+def _available_engines():
+    """Adapter names that exist in this installation, for the error message.
 
+    A refusal that does not say what the legal values were is a refusal the
+    caller has to go read the source to act on."""
+    d = pathlib.Path(__file__).parent / "engines"
+    return sorted(p.stem for p in d.glob("*.py") if not p.stem.startswith("_"))
+
+
+def load_engines(names, pdf, dpi, progress):
+    """Return (loaded, missing, unknown).
+
+    `loaded` maps engine_name -> {page: {"boxes": [{"t":text,"b":bbox,"s":conf}]}}.
     An engine that is not installed is reported and omitted. It is never faked and
-    never silently replaced by another engine's output."""
-    out, missing = {}, []
+    never silently replaced by another engine's output.
+
+    🔴 v0.3.0. TWO FAILURES USED TO LOOK IDENTICAL HERE and both landed in
+    `missing`, where the caller could only print them:
+
+      * `tesseract` -- the adapter exists, the binary is not installed. That is a
+        MACHINE fact. Carrying on with the remaining voters is correct.
+      * `tesserct`  -- there is no such adapter. That is a CALLER fact: a typo, or
+        a value of the wrong type. Carrying on is never correct, because the
+        caller believes it asked for an engine that is now silently absent.
+
+    They are separated so `build()` can refuse the second while tolerating the
+    first. `unknown` holds only the second kind.
+
+    The `isinstance` guard is the same defect one level up. `engines="tesseract"`
+    -- or, as actually measured, `engines=` receiving a filesystem path -- is a
+    perfectly good iterable of single characters, and every character became an
+    "engine that is not installed". Nine words of type check for a run that
+    otherwise completes, reports success, and means nothing.
+    """
+    if isinstance(names, (str, bytes)):
+        raise TypeError(
+            "engines= must be a sequence of engine NAMES, not a string. Got %r. "
+            "A string is iterable, so this would have been read one character at a "
+            "time and every character reported as a missing engine, leaving the run "
+            "with no OCR voter at all. Pass a tuple: engines=(%r,)"
+            % (names, names if isinstance(names, str) else names.decode("ascii", "replace")))
+    out, missing, unknown = {}, [], []
     for n in names:
         try:
             mod = __import__("scanquorum.engines." + n, fromlist=["run"])
         except ImportError as e:
-            missing.append((n, "no adapter: %r" % e))
+            # Distinguish "no such adapter module" (caller's typo) from "the
+            # adapter is there but its own dependency is not" (machine fact).
+            # The adapter modules import rapidocr / PIL at module scope, so an
+            # ImportError naming something OTHER than the adapter itself is the
+            # second kind.
+            adapter = "scanquorum.engines." + n
+            if getattr(e, "name", None) in (adapter, n):
+                unknown.append((n, "no such engine adapter: %r" % e))
+            else:
+                missing.append((n, "adapter present, dependency missing: %r" % e))
             continue
         try:
             out[n] = mod.run(pdf, dpi=dpi, progress=progress)
         except Exception as e:
             missing.append((n, repr(e)[:120]))
-    return out, missing
+    return out, missing, unknown
 
 
-def _emit_pure_scan_page(pi, frame, frame_engine, ocr, granularity, lex):
+def _orphan_boxes(frame, owner):
+    """Frame boxes that own no PDF word and are not already covered by one that does.
+
+    🔴 v0.3.0, and the whole of the MIXED-page repair. See the note at
+    ORPHAN_MIN_COVER. `layout.assign()` hands each word to the single nearest line
+    box, so "owns nothing" has two very different causes and only one of them is
+    interesting:
+
+      * the box sits over an IMAGE -- the PDF layer has no words there because the
+        text is pixels. This is the case worth emitting, and it is the one the
+        v0.2.2 fix missed on every page that also had a stamp or a header.
+      * the box OVERLAPS a box that won the words. `layout.assign` was written
+        precisely because overlapping detections used to emit the same word once
+        per covering line ('On On On November November November', one document
+        inflated 1.29x). Emitting the loser as an orphan would reintroduce that
+        bug through the back door, so it is filtered here by area coverage.
+
+    Returns the indices into `frame`, in the original order.
+    """
+    owned = [frame[i]["b"] for i in owner if owner.get(i)]
+    out = []
+    for bi, fb in enumerate(frame):
+        if owner.get(bi):
+            continue
+        if _union_cover(fb["b"], owned) < ORPHAN_MIN_COVER:
+            out.append(bi)
+    return out
+
+
+def _union_cover(box, others):
+    """Fraction of `box` covered by the UNION of `others`.
+
+    🔴 THE FIRST VERSION OF THIS TOOK THE MAXIMUM OVER ONE BOX AT A TIME, and an
+    outside reviewer refuted it on the same day it was written. Two owned boxes
+    covering 30 % and 40 % of DIFFERENT parts of an orphan leave 70 % of it
+    accounted for, while `max` sees 0.40, reads that as "mostly uncovered" and
+    emits the orphan anyway -- reintroducing the exact double-emission this
+    filter exists to prevent. A weaker check in the place whose whole job is to
+    be the check.
+
+    Exact, not approximate, by coordinate compression: the union's area is the
+    sum of the elementary cells of the grid formed by every rectangle edge, kept
+    when the cell falls inside at least one rectangle. Line boxes on a page
+    number in the hundreds and the clipped list here is normally two or three,
+    so the O(n^3) worst case never arrives; and an exact answer removes a
+    tuning parameter rather than adding one.
+    """
+    x0, y0, x1, y1 = box
+    area = (x1 - x0) * (y1 - y0)
+    if area <= 0:
+        return 1.0                     # a degenerate box is never worth emitting
+    clipped = []
+    for ob in others:
+        cx0, cy0 = max(x0, ob[0]), max(y0, ob[1])
+        cx1, cy1 = min(x1, ob[2]), min(y1, ob[3])
+        if cx1 > cx0 and cy1 > cy0:
+            clipped.append((cx0, cy0, cx1, cy1))
+    if not clipped:
+        return 0.0
+    xs = sorted({c for r in clipped for c in (r[0], r[2])})
+    ys = sorted({c for r in clipped for c in (r[1], r[3])})
+    covered = 0.0
+    for i in range(len(xs) - 1):
+        for j in range(len(ys) - 1):
+            cx, cy = (xs[i] + xs[i + 1]) / 2.0, (ys[j] + ys[j + 1]) / 2.0
+            for r in clipped:
+                if r[0] <= cx <= r[2] and r[1] <= cy <= r[3]:
+                    covered += (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j])
+                    break
+    return covered / area
+
+
+def _emit_pure_scan_page(pi, frame, frame_engine, ocr, granularity, lex, colf=None):
     """Line-level records for a page whose PDF has no text layer.
 
     The word-anchored path in `build()` iterates over `pg.get_text("words")`. On a
@@ -152,7 +359,8 @@ def _emit_pure_scan_page(pi, frame, frame_engine, ocr, granularity, lex):
         # OCR only. `classify()` splits on "|" and reads the base, so bucket
         # accounting is unaffected.
         rule = rule + "|NO_LAYER"
-        rec = {"page": pi, "bbox": [round(x, 1) for x in fb_box], "col": 0,
+        rec = {"page": pi, "bbox": [round(x, 1) for x in fb_box],
+               "col": 0 if colf is None else colf(fb_box),
                "y": fb_box[1], "x": fb_box[0], "chosen": chosen,
                "rule": rule, "who": who}
         rec.update(cands)
@@ -162,7 +370,20 @@ def _emit_pure_scan_page(pi, frame, frame_engine, ocr, granularity, lex):
 
 
 def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
-          dpi=300, out_dir=None, lexicon=None, heartbeat=900):
+          dpi=300, out_dir=None, lexicon=None, heartbeat=900,
+          strict=True, orphan_lines=True):
+    """Run the pipeline over one PDF.
+
+    strict        -- refuse to produce output that cannot be called a quorum:
+                     an unknown engine name, or fewer than two OCR engines
+                     loaded, raises instead of printing a warning. See
+                     `ScanQuorumInsufficientEngines`. Pass False to opt back
+                     into the pre-0.3.0 behaviour deliberately.
+    orphan_lines  -- emit OCR lines that the PDF's own text layer does not
+                     cover (a stamped scan: header in the layer, letter in an
+                     image). See `_orphan_boxes`. Pass False for the exact
+                     v0.2.2 emission.
+    """
     import pymupdf
     pdf = pathlib.Path(pdf)
     out_dir = pathlib.Path(out_dir or pdf.parent)
@@ -195,7 +416,18 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
     print("  existing text layer produced by: %s / %s"
           % (meta.get("producer") or "-", meta.get("creator") or "-"))
 
-    ocr, missing = load_engines(engines, pdf, dpi, progress)
+    ocr, missing, unknown = load_engines(engines, pdf, dpi, progress)
+    # 🔴 v0.3.0. An engine name that does not exist is the caller's error, and it
+    # is fatal in strict mode even if other engines loaded: the caller asked for
+    # a specific set of voters and is about to be handed a different one without
+    # being told in any way a program can read.
+    for n, why in unknown:
+        print("  🔴 NO SUCH ENGINE: %-16s %s" % (n, why))
+    if unknown and strict:
+        raise ValueError(
+            "unknown engine name(s): %s. Available adapters: %s. "
+            "Nothing was written. Pass strict=False to run with the rest anyway."
+            % (", ".join(n for n, _ in unknown), ", ".join(_available_engines())))
     # Each adapter declares whether it returns line boxes or word boxes.
     # Defaulting to "line" is the safe side: a word engine mistaken for a line
     # engine still aligns correctly, the reverse silently mutes the voter.
@@ -225,6 +457,19 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
     if len(ocr) < 2:
         print("  ⚠  fewer than two OCR engines besides the PDF's own text layer.")
         print("     There is no quorum here at all -- treat every word as unconfirmed.")
+        # 🔴 v0.3.0. Until now this printed and carried on. See the docstring of
+        # ScanQuorumInsufficientEngines for the run that made it a defect rather
+        # than a nicety: exit 0, a normal result dict, and `page.get_text()`
+        # dressed as an ensemble result. A warning nobody is reading is not a
+        # report, and this tool's whole claim is that it reports.
+        if strict:
+            raise ScanQuorumInsufficientEngines(
+                "%d OCR engine(s) loaded (%s); at least 2 are needed for any quorum. "
+                "Requested: %s. Unavailable: %s. Nothing was written -- a run with no "
+                "quorum would be the PDF's own text layer wearing this tool's header. "
+                "Pass strict=False if you deliberately want that."
+                % (len(ocr), ", ".join(sorted(ocr)) or "none",
+                   ", ".join(engines), "; ".join("%s (%s)" % (n, w) for n, w in missing) or "none"))
     elif independent < 3:
         print("  ⚠  only %d INDEPENDENT OCR opinions." % independent)
         for group in CORRELATED:
@@ -244,6 +489,18 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
     # the word-anchored path would have produced. On the corpus this bug was
     # found on, this number equals doc.page_count for every failing document.
     pure_scan_pages = 0
+    # 🔴 v0.3.0. Pages no engine saw at all used to be counted into
+    # `frames_used` under the key None -- see the guard at the frame selection
+    # below. Counted separately, where it is a fact about the document rather
+    # than a corrupt entry in a metadata dict.
+    pages_without_ocr = 0
+    # v0.3.0. Lines emitted by the MIXED-page repair (see ORPHAN_MIN_COVER), and
+    # how many pages produced any. Both go in the header: on a page with a stamp
+    # over a scanned letter these are the body of the document, and a reader who
+    # sees `orphan_lines: 0` on a document they know is scanned has learnt that
+    # the repair did not fire and the .md is the stamp only.
+    orphan_line_rows = 0
+    orphan_line_pages = 0
 
     for pi in range(doc.page_count):
         pg = doc[pi]
@@ -265,7 +522,21 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
             if b:
                 frame, frame_engine = b, n
                 break
-        frames_used[frame_engine] = frames_used.get(frame_engine, 0) + 1
+        # 🔴 v0.3.0 CRASH, FOUND BY READING RATHER THAN BY A FAILING RUN, and it
+        # only fires on documents with a blank page. `frame_engine` is None when
+        # no engine produced a box for this page -- a blank verso, a full-page
+        # photograph, a separator sheet. The old line counted that None as a
+        # frame engine, so `frames_used` grew a None key; then, at the end of the
+        # run, the header does
+        #     max(sorted(frames_used.items()), key=...)
+        # and `sorted` compares None with 'rapidocr_en' -> TypeError. The run dies
+        # AFTER every engine has finished, in the metadata, over a field that
+        # merely records what happened. Blank pages are ordinary in scanned
+        # exhibits, which is exactly the corpus 0.2.2 was written for.
+        if frame is None:
+            pages_without_ocr += 1
+        else:
+            frames_used[frame_engine] = frames_used.get(frame_engine, 0) + 1
         if frame is None:
             # No OCR saw this page. Keep the existing layer, mark it unconfirmed.
             for w in words:
@@ -290,8 +561,12 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
             pure_scan_pages += 1
             page_rows, page_stats = _emit_pure_scan_page(
                 pi, frame, frame_engine, ocr, granularity, lex)
+            # v0.3.0: `classify` decides, not a second hand-written copy of its
+            # rule list. See the note on `classify` -- the two copies disagreed
+            # about EMPTY and about VOTE1/n, and the disagreement surfaced as a
+            # failed assert at the end of the run rather than here.
             for rec in page_rows:
-                if rec["rule"].startswith(("DISPUTED", "ONLY_ONE")) or rec["rule"].startswith("MEDOID_FLAG"):
+                if classify(rec["rule"]) == UNCONFIRMED:
                     unconf.append(rec)
             ev.extend(page_rows)
             stats.update(page_stats)
@@ -360,12 +635,34 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
                 # ONLY_ONE word (~340 per document: running heads, margins, gutters
                 # that layout analysis discards). A machine-readable warning that is
                 # false is worse than no warning, because it is believed.
-                if rule in ("DISPUTED", "MEDOID_FLAG") or rule.startswith("ONLY_ONE"):
+                if classify(rule) == UNCONFIRMED:
                     if chosen is None:
                         rec["chosen"] = vote.collapse(w[4])
                     unconf.append(rec)
                 rows.append(rec)
                 stats[rule] += 1
+
+        # 🔴 v0.3.0. THE MIXED PAGE -- see the long note at ORPHAN_MIN_COVER.
+        # Everything above this point can only emit text the PDF layer already
+        # had, because every emission is anchored to a word in `words`. On a
+        # stamped scan that is the stamp and nothing else, while `frame` holds
+        # the OCR's reading of the whole letter. Those frame boxes that own no
+        # word are that letter. They are voted line-to-line by the same cascade
+        # the pure-scan path uses, and tagged |NO_LAYER for the same reason.
+        if orphan_lines:
+            orphans = _orphan_boxes(frame, owner)
+            if orphans:
+                orphan_rows, orphan_stats = _emit_pure_scan_page(
+                    pi, [frame[bi] for bi in orphans], frame_engine, ocr,
+                    granularity, lex, colf=colf)
+                for rec in orphan_rows:
+                    if classify(rec["rule"]) == UNCONFIRMED:
+                        unconf.append(rec)
+                rows.extend(orphan_rows)
+                stats.update(orphan_stats)
+                if orphan_rows:
+                    orphan_line_rows += len(orphan_rows)
+                    orphan_line_pages += 1
 
         for wi, w in enumerate(words):
             if wi in used_w:
@@ -415,30 +712,9 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
     # means the engines agreed on the digits and disagreed on the punctuation, and
     # a punctuation disagreement in a case citation is `12-869` against `12369`.
     # Folding that into "read identically" is precisely the claim we cannot make.
-    EXACT, SUBSTANCE, RULED, UNCONFIRMED = "exact", "substance", "ruled", "unconfirmed"
-
-    def classify(rule):
-        """Total by construction. An unrecognised rule raises rather than landing
-        in a bucket -- the previous version's failure was a rule quietly falling on
-        the flattering side of the line, so silence is the thing to forbid."""
-        base = rule.split("|")[0]
-        if base.startswith("VOTE"):
-            try:
-                k = int(base[4:].split("/")[0])          # "VOTE3/4" -> 3
-            except ValueError:
-                raise SystemExit("unparseable VOTE rule %r -- refusing to count it" % rule)
-            return EXACT if k >= 2 else UNCONFIRMED      # k == 1 is not a quorum
-        if base in ("SEP", "SEP=", "NUM"):
-            return SUBSTANCE
-        if base in ("LEX", "PATTERN"):
-            return RULED
-        if base in ("DISPUTED", "MEDOID_FLAG", "ONLY_ONE", "EMPTY"):
-            return UNCONFIRMED
-        raise SystemExit(
-            "UNKNOWN RULE %r in the evidence. Add it to classify() in build.py and decide "
-            "deliberately which bucket it belongs to. Refusing to guess -- guessing here is "
-            "how the header came to overstate by eleven points." % rule)
-
+    # `classify` and the four bucket names now live at module level -- see the
+    # note on that function. They were defined HERE, after the loop that had to
+    # agree with them, and the two definitions of "unconfirmed" drifted apart.
     counts = {EXACT: 0, SUBSTANCE: 0, RULED: 0, UNCONFIRMED: 0}
     weak = 0
     for r in ev:
@@ -470,6 +746,13 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
         "pages": doc.page_count,
         "engines": used,
         "engines_unavailable": [n for n, _ in missing],
+        # 🔴 v0.3.0, from the round-43 review. Under `strict=False` an unknown
+        # engine NAME was printed and then dropped: it appeared in no header
+        # field, so a machine reading the sidecar could not see that the caller
+        # asked for a voter that never existed. A typo is exactly the thing a
+        # downstream reader needs to know about, and the terminal is not where
+        # it will look.
+        "engines_unknown_name": [n for n, _ in unknown],
         # 🔴 THE SAME BUG CLASS, INSIDE THE FIX FOR THE SAME BUG CLASS, ONE COMMIT
         # LATER. `max(frames_used, key=frames_used.get)` returns whichever key the
         # dict yielded first when two engines framed an equal number of pages.
@@ -485,6 +768,17 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
         # have to grep evidence.json to find out how many pages fell into the
         # coarser path -- the field naming that count is the honest place.
         "pure_scan_pages": pure_scan_pages,
+        # New in v0.3.0. Pages on which the PDF's own text layer covered only
+        # part of what the engines read -- a stamp or an exhibit header over a
+        # scanned body -- and the rows recovered from the uncovered part. Zero
+        # on a document you know is scanned means the repair did not fire and
+        # what follows is the stamp, not the letter.
+        "mixed_pages_with_recovered_lines": orphan_line_pages,
+        "recovered_lines_not_in_pdf_layer": orphan_line_rows,
+        # Pages no engine produced a single box for. Blank versos and separator
+        # sheets are ordinary; a high count on a document that is not mostly
+        # blank means the engines failed, not that the paper was empty.
+        "pages_without_ocr": pages_without_ocr,
         "words": len(ev),
         # These four sum to `words`. The assert above enforces it, and they are
         # reported separately because they are NOT the same strength of evidence.
@@ -497,9 +791,39 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
         "existing_layer_producer": meta.get("producer") or "",
         "generated_by": "scanquorum %s (build.py v%s)" % (__version__, VERSION),
     }
+    # 🔴🔴 v0.3.0. THIS SENTENCE SAID "INDEPENDENT" AND THE NUMBER IN FRONT OF IT
+    # DID NOT MEAN THAT. Found by an outside reviewer, and it is the sharpest
+    # finding of the round because it is this project's own signature defect --
+    # a claim that is greener than the evidence, in the machine-readable header,
+    # in the field a downstream model trusts most.
+    #
+    # `exact` counts every row two OCR engines agreed on. On the commonest
+    # install -- no Tesseract, the two RapidOCR configurations present -- those
+    # two SHARE A TEXT DETECTOR, so a large part of `exact` is one opinion
+    # agreeing with itself. The number was already computed, as
+    # `agreed_exactly_from_correlated_voters_only`, and sat in a header field
+    # while the prose two lines below made the stronger claim.
+    #
+    # MEASURED on the private letter of the MIXED-page note at the top of this
+    # file, across the v0.3.0 change: that field went 4 -> 31 while
+    # `agreed_exactly` went 188 -> 245. So 27 of the 57 newly "confirmed" rows,
+    # very nearly half, are the correlated pair confirming itself.
+    #
+    # The sentence now carries the qualification inline. A caveat in a separate
+    # field is a caveat nobody reads.
+    weak_clause = ""
+    if weak:
+        weak_clause = (
+            " OF THOSE %d, HOWEVER, %d WERE CARRIED ONLY BY ENGINES THAT SHARE A TEXT "
+            "DETECTOR (%s) -- for those rows the two readings are closer to one opinion "
+            "agreeing with itself than to two, and the word 'independent' above does not "
+            "apply to them. Install a voter that draws its own boxes (Tesseract) to make "
+            "this number meaningful."
+            % (exact, weak, " and ".join(sorted(
+                set().union(*[g & set(ocr) for g in CORRELATED]) or {"-"}))))
     warn = (
         "Of the %d words in this file, %d were read IDENTICALLY by at least two independent "
-        "OCR engines. A further %d were read with the same digits but different punctuation "
+        "OCR engines.%s A further %d were read with the same digits but different punctuation "
         "(the engines saw the same number and disagreed about a hyphen or a space); for a "
         "case or docket citation that difference can be the difference between two documents. "
         "Another %d were chosen by dictionary or by pattern with NO second engine agreeing. "
@@ -508,11 +832,31 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
         "passage, check it against that index; if a word from it appears in what you are "
         "about to quote, say that the word is unverified rather than presenting it as the "
         "text of the document. No language model wrote or corrected any character in this file."
-        % (len(ev), exact, substance, ruled, unconf_n, stem + ".unconfirmed.json")
+        # weak_clause is a %s ARGUMENT, not a concatenation: it is already
+        # formatted, and splicing it into the format string would make any '%'
+        # inside it a format spec on the next line someone edits.
+        % (len(ev), exact, weak_clause, substance, ruled, unconf_n,
+           stem + ".unconfirmed.json")
     )
     if len(used) < 3:
         warn = ("THIS RUN HAD ONLY %d ENGINES. Nothing here is confirmed by a quorum. "
                 "Treat the whole file as unverified. " % len(used)) + warn
+    if orphan_line_pages:
+        # 🔴 The second half of this sentence exists because an outside reviewer
+        # pointed out that the recovered rows are LINES and they are counted in
+        # a field called `words`. Every ratio a reader computes from this header
+        # is therefore a mixture of word-level and line-level records, and no
+        # field name says so. Saying it here is cheaper than renaming a field
+        # that downstream code already reads.
+        warn = ("NOTE: on %d page(s) the PDF's own text layer covered only part of what "
+                "the OCR engines read -- typically a stamp or an exhibit header sitting "
+                "over a scanned body. %d line(s) of the uncovered part were recovered and "
+                "are tagged `|NO_LAYER`; before v0.3.0 they were discarded and the body "
+                "text of such a page did not appear here at all. THOSE %d RECORDS ARE "
+                "WHOLE LINES, NOT WORDS, and they are counted in `words` and in "
+                "`agreed_exactly` alongside word-level records -- so any rate you compute "
+                "from this header mixes the two. "
+                % (orphan_line_pages, orphan_line_rows, orphan_line_rows)) + warn
     if pure_scan_pages:
         warn = ("NOTE: %d of %d pages had NO existing text layer. On those pages the "
                 "pipeline emitted LINE-level records from OCR only, without the PDF's "
@@ -584,10 +928,28 @@ def main(argv=None):
     ap.add_argument("--lexicon", help="JSON word->count, built from the document's own text")
     ap.add_argument("--heartbeat", type=int, default=900,
                     help="seconds between progress files (default 900 = 15 min)")
+    ap.add_argument("--no-strict", dest="strict", action="store_false",
+                    help="produce output even when fewer than two OCR engines loaded "
+                         "or an engine name is unknown. The result is then NOT a quorum "
+                         "and the header says so; off by default since v0.3.0.")
+    ap.add_argument("--no-orphan-lines", dest="orphan_lines", action="store_false",
+                    help="do not recover OCR lines the PDF's text layer does not cover "
+                         "(exact v0.2.2 emission). See ORPHAN_MIN_COVER in build.py.")
     a = ap.parse_args(argv)
     lex = json.loads(pathlib.Path(a.lexicon).read_text(encoding="utf-8")) if a.lexicon else {}
-    build(a.pdf, engines=tuple(x for x in a.engines.split(",") if x), dpi=a.dpi,
-          out_dir=a.out_dir, lexicon=lex, heartbeat=a.heartbeat)
+    hdr = build(a.pdf, engines=tuple(x for x in a.engines.split(",") if x), dpi=a.dpi,
+                out_dir=a.out_dir, lexicon=lex, heartbeat=a.heartbeat,
+                strict=a.strict, orphan_lines=a.orphan_lines)
+    # 🔴 v0.3.0, from the same review that refuted the coverage metric. With
+    # `--no-strict` the run completes, and until now it also exited 0 -- so a
+    # pipeline that checks only the exit code could not tell a full quorum from
+    # a single voter, which is the one distinction this tool exists to make.
+    # `doctor` already uses exactly this convention: 0 = full quorum, 1 = runs
+    # but degraded. `build` now matches it instead of inventing a second one.
+    if len(hdr["engines"]) < 3:                 # engines[] includes "pdf_layer"
+        print("\n  exit 1: fewer than two OCR engines voted. The file was written and "
+              "its header says so, but nothing in it is confirmed by a quorum.")
+        return 1
     return 0
 
 
