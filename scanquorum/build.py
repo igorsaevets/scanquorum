@@ -12,6 +12,8 @@
 #   4. write:  <name>.md          clean text, provenance header, page markers
 #              <name>.unconfirmed.json   every place a person should look at
 #              <name>.evidence.json      every candidate from every engine
+#      with --dump-raw DIR also DIR/<name>.raw.json: every engine's readings before
+#      voting, from which `scanquorum replay` rebuilds the three files with no OCR
 #
 # DESIGN RULE THROUGHOUT: the tool reports what it could not do. A missing engine is
 # printed, counted, and recorded in the sidecar header -- never silently skipped. A
@@ -26,12 +28,14 @@ import pathlib
 import argparse
 import importlib
 import importlib.util
+import tempfile
 import traceback
 import collections
 
 from . import vote
 from . import layout
 from . import front_matter
+from . import raw
 from . import __version__
 
 # Module version, bumped when this file's behaviour changes. Distinct from the
@@ -146,6 +150,15 @@ class ScanQuorumUnreadableInput(ScanQuorumRefusal, ValueError):
 
     v0.3.1. In 0.3.0 this escaped `main()` as a traceback with exit 1, which is
     the code that promises a written, degraded file.
+    """
+
+
+class ScanQuorumBadOption(ScanQuorumRefusal, ValueError):
+    """An option cannot be honoured: the `--dump-raw` folder cannot be written, or
+    the lexicon cannot be recorded in it.
+
+    P24. Refused BEFORE any engine runs. A recording that fails after hours of
+    OCR is exactly the loss the recording exists to prevent.
     """
 
 
@@ -286,19 +299,23 @@ def resolve_engines(names):
     return mods, missing, unknown
 
 
-def run_engines(mods, pdf, dpi, progress):
+def run_engines(mods, pdf, dpi, progress, timing=None):
     """Run resolved adapters: (loaded, missing).
 
     `loaded` maps engine_name -> {page: {"boxes": [{"t":text,"b":bbox,"s":conf}]}}.
     An adapter that raises is reported in `missing` and omitted. It is never
     faked and never silently replaced by another engine's output.
+    `timing`, when a dict, receives each adapter's wall-clock seconds (P24).
     """
     out, missing = {}, []
     for n, mod in mods.items():
+        t = time.time()
         try:
             out[n] = mod.run(pdf, dpi=dpi, progress=progress)
         except Exception as e:
             missing.append((n, repr(e)[:120]))
+        if timing is not None:
+            timing[n] = round(time.time() - t, 3)
     return out, missing
 
 
@@ -493,8 +510,13 @@ def _emit_pure_scan_page(pi, frame, frame_engine, ocr, granularity, lex, colf=No
 
 def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
           dpi=300, out_dir=None, lexicon=None, heartbeat=900,
-          strict=True, orphan_lines=True):
+          strict=True, orphan_lines=True, dump_raw=None):
     """Run the pipeline over one PDF.
+
+    dump_raw      -- a folder: write `<stem>.raw.json` there with every engine's
+                     readings, timings and versions, taken after OCR and before
+                     any voting, so `replay()` can rebuild the three files with
+                     no OCR (P24 step 1). It never changes a byte of the outputs.
 
     strict        -- refuse to produce output that cannot be called a quorum:
                      an unknown engine name, or fewer than two OCR engines
@@ -514,22 +536,34 @@ def build(pdf, engines=("rapidocr_multi", "rapidocr_en", "tesseract"),
     opened = []
     try:
         return _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict,
-                      orphan_lines, opened)
+                      orphan_lines, opened, dump_raw=dump_raw)
     finally:
         for d in opened:
             if not d.is_closed:
                 d.close()
 
 
-def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines, opened):
+def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines, opened,
+           dump_raw=None, replayed=None):
     import pymupdf
     pdf = pathlib.Path(pdf)
     # 🔴 v0.3.1. Everything that can be refused without reading the document is
     # refused HERE, before the PDF is opened, a directory is created or an engine
     # runs. See `resolve_engines` for what 0.3.0 did instead.
-    if not isinstance(engines, (str, bytes)):
-        engines = tuple(engines)            # a generator would be spent by the resolver
-    mods, missing, unknown = resolve_engines(engines)
+    if replayed is None:
+        if not isinstance(engines, (str, bytes)):
+            engines = tuple(engines)            # a generator would be spent by the resolver
+        mods, missing, unknown = resolve_engines(engines)
+    else:
+        # Replay (P24): the engine states come from the recording. No adapter is
+        # imported -- the real ones import rapidocr or look for the Tesseract
+        # binary at module scope -- so a name stands where a module stood, and
+        # nothing below runs one. Everything after OCR is the code of a build.
+        rec_e = replayed["engines"]
+        engines = tuple(rec_e["requested"])
+        mods = dict.fromkeys(rec_e["resolved"])
+        missing = [tuple(x) for x in rec_e["missing_before_run"]]
+        unknown = [tuple(x) for x in rec_e["unknown_name"]]
     # 🔴 v0.3.0. An engine name that does not exist is the caller's error, and it
     # is fatal in strict mode even if other engines loaded: the caller asked for
     # a specific set of voters and is about to be handed a different one without
@@ -555,40 +589,136 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
         doc.close()
         raise ScanQuorumUnreadableInput(
             "%s is encrypted and no password was given. Nothing was written." % pdf.name)
+    if replayed is not None and doc.page_count != replayed["source"]["page_count"]:
+        doc.close()
+        raise ScanQuorumUnreadableInput(
+            "%s has %d pages; the recording has %d. Nothing was written."
+            % (pdf.name, doc.page_count, replayed["source"]["page_count"]))
 
     out_dir = pathlib.Path(out_dir or pdf.parent)
     made_dir = not out_dir.exists()
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = pdf.stem
+    # P24. The recording is checked BEFORE any engine runs (as in 0.3.1: a refusal
+    # meant to come before the expensive step must be tested with an input where
+    # that step could start). Hours of OCR followed by "cannot write the dump" is
+    # the one outcome --dump-raw must never have.
+    dump_dir = None
+    if dump_raw is not None and replayed is None:
+        dump_dir = pathlib.Path(dump_raw)
+        why = None
+        try:
+            json.dumps(lexicon)
+        except (TypeError, ValueError) as e:
+            why = "the lexicon cannot be recorded as JSON (%s)" % e
+        if why is None:
+            try:
+                dump_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryFile(dir=str(dump_dir)):
+                    pass
+            except OSError as e:
+                why = "the folder %s cannot be written (%s)" % (dump_dir, e)
+        if why:
+            doc.close()
+            if made_dir:
+                try:
+                    out_dir.rmdir()
+                except OSError:
+                    pass
+            raise ScanQuorumBadOption("--dump-raw: %s. Nothing was written and no engine ran." % why)
     t0 = time.time()
     last_beat = [t0]
     wrote_progress = [False]
+    # P24: every stage is timed from its OWN start. The estimate used to
+    # divide the current stage's pages by the time since the BUILD started, so the
+    # second and third engines inherited the first one's hours.
+    plan = ["voting"] if replayed is not None else list(mods) + ["voting"]
+    stages = {}                       # name -> {"t0", "t_last", "done", "total"}
+    clock = [t0]                      # when the previous page of any stage ended
+    page_seconds = {}                 # stage -> seconds of each page, for the recording
 
-    def progress(done, total, what="", final=False):
+    def _rate(st):
+        return (st["t_last"] - st["t0"]) / st["done"] if st and st["done"] else None
+
+    def progress(done, total, what="", final=False, extra=None):
         """Long runs must leave a trace on disk, not only on a terminal nobody is
         watching. Without this, a stalled run and a slow run look identical.
 
         v0.3.1: "finished" is true only in the record written after the output
         files exist. In 0.3.0 it was `done >= total` of whichever stage reported,
         so the first engine to finish its pages declared the whole run finished
-        while the next engine had not started."""
+        while the next engine had not started.
+
+        P24: `minutes_left` = this stage at its own page rate, plus every engine
+        not yet started at the mean page rate of the engines already finished in
+        this run (the running one's when none has); voting is not in it. Each
+        stage's measured rate is in `stages`, so the figure can be checked. The
+        file is replaced atomically, never rewritten in place."""
         now = time.time()
+        if what and not final:
+            st = stages.get(what)
+            if st is None:
+                st = stages[what] = {"t0": clock[0], "t_last": clock[0], "done": 0, "total": total}
+            if done > st["done"]:
+                page_seconds.setdefault(what, []).append(round(now - clock[0], 3))
+                st["done"], st["t_last"] = done, now
+            st["total"] = total
+        clock[0] = now
         if not final and now - last_beat[0] < heartbeat and done < total:
             return
         last_beat[0] = now
         pct = 100.0 * done / max(total, 1)
-        eta = (now - t0) / max(done, 1) * (total - done) / 60.0
+        rate = _rate(stages.get(what))
+        cur = stages.get(what)
+        stage_left = rate * (cur["total"] - cur["done"]) if rate is not None else None
+        finished = [_rate(s) for n, s in stages.items()
+                    if n not in ("voting", what) and s["done"] and s["done"] >= s["total"]]
+        per_page = (sum(finished) / len(finished) if finished
+                    else (rate if what != "voting" else None))
+        pending = [n for n in plan if n not in stages and n != "voting"]
+        if final:
+            left = 0.0
+        elif stage_left is None or (pending and per_page is None):
+            left = None
+        else:
+            left = stage_left + len(pending) * doc.page_count * (per_page or 0.0)
+        names = plan + [n for n in stages if n not in plan]
         rec = {"stage": what, "done": done, "total": total, "percent": round(pct, 1),
-               "minutes_left": round(eta, 1), "finished": final,
+               "minutes_left": None if left is None else round(left / 60.0, 1),
+               "stage_minutes_left": None if stage_left is None else round(stage_left / 60.0, 1),
+               "stages": [{"stage": n,
+                           "state": ("pending" if n not in stages
+                                     else "done" if stages[n]["done"] >= stages[n]["total"]
+                                     else "running" if n == what and not final else "stopped"),
+                           "done": stages[n]["done"] if n in stages else 0,
+                           "seconds_per_page": (None if _rate(stages.get(n)) is None
+                                                else round(_rate(stages[n]), 2))}
+                          for n in names],
+               "eta_basis": "this stage at its own page rate, plus each engine not yet started at "
+                            "the mean page rate of the engines finished in this run (the running "
+                            "one's if none has); voting not included",
+               "finished": final,
                "stale_if_older_than_seconds": heartbeat * 2,
                "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        (out_dir / (stem + ".progress.json")).write_text(
-            json.dumps(rec, indent=1), encoding="utf-8", newline="\n")
+        if extra:
+            rec.update(extra)
+        raw.atomic_write(out_dir / (stem + ".progress.json"), json.dumps(rec, indent=1).encode("utf-8"))
         wrote_progress[0] = True
-        print("  [%5.1f%%] %s  %d/%d  ~%.0f min left" % (pct, what, done, total, eta))
+        if final:
+            print("  [%5.1f%%] %s  %d/%d" % (pct, what, done, total))
+        else:
+            print("  [%5.1f%%] %s  %d/%d  ~%s min left in this stage, %s min in all"
+                  % (pct, what, done, total,
+                     "?" if stage_left is None else "%.0f" % (stage_left / 60.0),
+                     "?" if left is None else "~%.0f" % (left / 60.0)))
 
     meta = doc.metadata or {}
-    print("scanquorum build v%s" % VERSION)
+    if replayed is None:
+        print("scanquorum build v%s" % VERSION)
+    else:
+        print("scanquorum replay v%s -- no OCR: engine readings from %s (recorded %s)"
+              % (VERSION, front_matter.for_terminal(replayed["_replay_source"]["file"]),
+                 replayed.get("created_utc", "?")))
     # 🔴 v0.3.2. The file name and the metadata belong to the document under
     # inspection, and they went to the terminal raw: an escape sequence in a
     # producer string could clear the screen or retitle the window, and a bidi
@@ -599,13 +729,24 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
           % (front_matter.for_terminal(meta.get("producer") or "-"),
              front_matter.for_terminal(meta.get("creator") or "-")))
 
-    ocr, failed = run_engines(mods, pdf, dpi, progress)
+    engine_seconds = {}
+    missing_before = list(missing)
+    if replayed is None:
+        clock[0] = t_ocr = time.time()
+        ocr, failed = run_engines(mods, pdf, dpi, progress, timing=engine_seconds)
+        ocr_seconds = time.time() - t_ocr
+    else:
+        ocr = replayed["observations"]
+        failed = [tuple(x) for x in replayed["engines"]["failed_while_running"]]
     missing = missing + failed
     # Each adapter declares whether it returns line boxes or word boxes.
     # Defaulting to "line" is the safe side: a word engine mistaken for a line
     # engine still aligns correctly, the reverse silently mutes the voter.
     granularity = {}
     for n in ocr:
+        if replayed is not None:
+            granularity[n] = replayed["engines"]["granularity"][n]     # recorded, not imported
+            continue
         mod = __import__("scanquorum.engines." + n, fromlist=["GRANULARITY"])
         granularity[n] = getattr(mod, "GRANULARITY", "line")
 
@@ -658,6 +799,16 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
                       % " and ".join(sorted(group & set(ocr))))
                 print("     their agreement is weaker evidence than the count suggests.")
         print("     Install Tesseract for a voter that draws its own boxes.")
+
+    # P24 step 1. The recording is taken HERE: after every engine has run
+    # and after the last refusal, before layout and voting. So a crash anywhere
+    # after this point still leaves the hours of OCR on disk, and `replay` can run
+    # the fixed code over them.
+    if dump_dir is not None:
+        _write_recording(dump_dir / (stem + raw.SUFFIX), pdf, doc, engines, mods,
+                         missing_before, failed, unknown, ocr, granularity, dpi, strict,
+                         orphan_lines, lexicon, engine_seconds, page_seconds, ocr_seconds)
+    clock[0] = time.time()                  # the voting stage is timed from here
 
     lex = lexicon if lexicon is not None else {}
     ev, unconf, stats = [], [], collections.Counter()
@@ -1090,12 +1241,25 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
         md.append(text)
         md.append("")
 
-    (out_dir / (stem + ".md")).write_text("\n".join(md), encoding="utf-8", newline="\n")
-    (out_dir / (stem + ".unconfirmed.json")).write_text(
-        json.dumps(unconf, ensure_ascii=False, indent=1), encoding="utf-8", newline="\n")
-    (out_dir / (stem + ".evidence.json")).write_text(
-        json.dumps(ev, ensure_ascii=False), encoding="utf-8", newline="\n")
-    progress(doc.page_count, doc.page_count, "done", final=True)
+    # 🔴 P24. ATOMIC, AND THE .md LAST. Until now the three files were
+    # rewritten in place, .md first and evidence last, while a batch runner
+    # counted a document as finished when its .md and .evidence.json existed: a run
+    # killed inside the evidence write left a truncated file that read as done.
+    # Now every byte is encoded before any file is touched, each file appears whole
+    # or not at all, and the .md -- the file a reader opens -- appears only after
+    # both side files; an older .md is removed before the first of them is replaced,
+    # so a set mixing two runs never carries one. The "finished" record comes last and
+    # carries the three sha256, so a reader can check the set came from one run.
+    # The bytes are those `write_text(..., encoding="utf-8", newline="\n")` wrote.
+    blobs = [(stem + ".unconfirmed.json",
+              json.dumps(unconf, ensure_ascii=False, indent=1).encode("utf-8")),
+             (stem + ".evidence.json", json.dumps(ev, ensure_ascii=False).encode("utf-8")),
+             (stem + ".md", "\n".join(md).encode("utf-8"))]
+    raw.atomic_write_many([(out_dir / name, data) for name, data in blobs], retract_last=True)
+    extra = {"outputs": {name: hashlib.sha256(data).hexdigest() for name, data in blobs}}
+    if replayed is not None:
+        extra["replayed_from"] = replayed["_replay_source"]
+    progress(doc.page_count, doc.page_count, "done", final=True, extra=extra)
 
     print("\n=== HOW EACH WORD WAS DECIDED ===")
     for r, n in sorted(stats.items(), key=lambda t: -t[1]):
@@ -1122,53 +1286,99 @@ def _build(pdf, engines, dpi, out_dir, lexicon, heartbeat, strict, orphan_lines,
     return hdr
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="scanquorum build")
-    ap.add_argument("pdf")
-    ap.add_argument("--engines", default="rapidocr_multi,rapidocr_en,tesseract")
-    ap.add_argument("--dpi", type=int, default=300)
-    ap.add_argument("--out-dir")
-    ap.add_argument("--lexicon", help="JSON word->count, built from the document's own text")
-    ap.add_argument("--heartbeat", type=int, default=900,
-                    help="seconds between progress files (default 900 = 15 min)")
-    ap.add_argument("--no-strict", dest="strict", action="store_false",
-                    help="produce output even when fewer than two OCR engines loaded "
-                         "or an engine name is unknown. The result is then NOT a quorum "
-                         "and the header says so; off by default since v0.3.0.")
-    ap.add_argument("--no-orphan-lines", dest="orphan_lines", action="store_false",
-                    help="do not recover OCR lines the PDF's text layer does not cover "
-                         "(exact v0.2.2 emission). See ORPHAN_MIN_COVER in build.py.")
-    a = ap.parse_args(argv)
-    # A refusal is "cannot run": exit 2, the code `doctor` uses for that state,
-    # and a message instead of a traceback. Left uncaught it exited 1 -- the code
-    # for "the file was written but the quorum is degraded" -- so a pipeline
-    # reading the exit code would go looking for an output that was never made.
-    # v0.3.1: the same holds for a lexicon or a PDF that cannot be read, which in
-    # 0.3.0 still left as tracebacks with exit 1.
+def _write_recording(path, pdf, doc, engines, mods, missing_before, failed, unknown, ocr,
+                     granularity, dpi, strict, orphan_lines, lexicon, engine_seconds,
+                     page_seconds, ocr_seconds):
+    """Write the engines' readings of this run (P24, schema in raw.py)."""
+    stable = raw.json_stable(ocr)
+    if not stable:
+        print("  ⚠  some engine readings change type through JSON (a tuple, a NaN): a replay "
+              "of %s may not reproduce this run byte for byte" % front_matter.for_terminal(path.name))
+    rec = {
+        "schema": raw.SCHEMA, "schema_version": raw.SCHEMA_VERSION,
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "written_by": dict({"scanquorum": __version__, "build_py": VERSION}, **raw.environment()),
+        "source": {"file_name": pdf.name, "sha256": _sha256(pdf), "bytes": pdf.stat().st_size,
+                   "page_count": doc.page_count,
+                   "pages": [[round(p.rect.width, 3), round(p.rect.height, 3), p.rotation]
+                             for p in doc]},
+        "renderer": raw.renderer_versions(),
+        "options": {"dpi": dpi, "strict": strict, "orphan_lines": orphan_lines, "lexicon": lexicon},
+        # Informational: replay runs THIS code's constants, which is the point of it.
+        "thresholds": {"PURE_SCAN_IOU_THR": PURE_SCAN_IOU_THR, "ORPHAN_MIN_COVER": ORPHAN_MIN_COVER,
+                       "FRAME_PREFERENCE": list(FRAME_PREFERENCE),
+                       "CORRELATED_GROUPS": [sorted(g) for g in CORRELATED_GROUPS]},
+        "engines": {"requested": list(engines), "resolved": list(mods), "ran": list(ocr),
+                    "missing_before_run": [list(x) for x in missing_before],
+                    "failed_while_running": [list(x) for x in failed],
+                    "unknown_name": [list(x) for x in unknown],
+                    "granularity": granularity,
+                    "described": {n: raw.describe(m) for n, m in mods.items()}},
+        "timing": {"ocr_seconds": round(ocr_seconds, 3), "engine_seconds": engine_seconds,
+                   "page_seconds": {n: page_seconds.get(n, []) for n in mods}},
+        "observations_json_stable": stable,
+        "observations_sha256": raw.canonical_sha256(ocr),
+        "observations": ocr,
+    }
+    raw.atomic_write(path, raw.dumps(rec))
+    print("  raw engine readings -> %s" % front_matter.for_terminal(str(path)))
+
+
+def replay(recording, pdf, out_dir=None, heartbeat=900):
+    """Rebuild the three output files of a recorded run WITHOUT any OCR (P24 step 1).
+
+    `recording` is the `<stem>.raw.json` that `build(dump_raw=...)` wrote; `pdf` is
+    the document it was made from, checked by sha256. The engine states, readings
+    and options (strict, orphan_lines, lexicon) come from the recording; everything
+    after OCR -- layout, voting, emission, the header -- is THIS code. So a fix to
+    the vote can be checked on a corpus without hours of OCR, and on unchanged code
+    the three files and the exit code come out byte for byte as the recorded run.
+
+    No adapter module is imported and no engine binary is called; a test runs this
+    with rapidocr, onnxruntime and every scanquorum.engines module blocked. Refusals
+    are the ones of `build()` plus: a recording that does not parse, has another
+    schema, was altered after it was written, or belongs to another PDF.
+    """
+    pdf = pathlib.Path(pdf)
+    recording = pathlib.Path(recording)
     try:
-        lex = json.loads(pathlib.Path(a.lexicon).read_text(encoding="utf-8")) if a.lexicon else {}
-    except (OSError, ValueError) as e:
-        print("\n  exit 2: refused, nothing was written.\n  --lexicon %s is not a readable "
-              "JSON file: %s" % (a.lexicon, e), file=sys.stderr)
-        return 2
-    # v0.3.1: "rapidocr_multi, rapidocr_en" -- a space after the comma -- was an
-    # unknown engine " rapidocr_en" and a refusal.
-    names = tuple(x.strip() for x in a.engines.split(",") if x.strip())
+        rec = raw.load(recording)
+    except ValueError as e:
+        raise ScanQuorumUnreadableInput("the recording cannot be used: %s. Nothing was written."
+                                        % e) from e
     try:
-        hdr = build(a.pdf, engines=names, dpi=a.dpi,
-                    out_dir=a.out_dir, lexicon=lex, heartbeat=a.heartbeat,
-                    strict=a.strict, orphan_lines=a.orphan_lines)
-    except ScanQuorumRefusal as e:
-        print("\n  exit 2: refused, nothing was written.\n  %s" % e, file=sys.stderr)
-        return 2
+        sha = _sha256(pdf)
+    except OSError as e:
+        raise ScanQuorumUnreadableInput("cannot read %s: %s. Nothing was written." % (pdf, e)) from e
+    if sha != rec["source"]["sha256"]:
+        raise ScanQuorumUnreadableInput(
+            "%s is not the PDF this recording was made from (sha256 %s..., recorded %s... for %s). "
+            "Nothing was written." % (pdf.name, sha[:12], str(rec["source"]["sha256"])[:12],
+                                      rec["source"].get("file_name")))
+    rec["_replay_source"] = {"file": recording.name, "sha256": _sha256(recording)}
+    if rec["source"].get("file_name") != pdf.name:
+        print("  ⚠  recorded as %s, replayed as %s: the header names the file it is given"
+              % (front_matter.for_terminal(str(rec["source"].get("file_name"))),
+                 front_matter.for_terminal(pdf.name)))
+    try:
+        now = raw.renderer_versions()
     except Exception:
-        # Not 1: 1 promises a written file. Whatever this run wrote, if anything,
-        # was written by code that then failed, and must not be used.
-        traceback.print_exc()
-        print("\n  exit 3: internal error -- a bug in scanquorum, not a problem with the "
-              "input. Do not use any output of this run; the traceback above is the "
-              "report.", file=sys.stderr)
-        return 3
+        now = None
+    if now != rec.get("renderer"):
+        print("  ⚠  the recording was made with %s and this is %s: the PDF's own words are read "
+              "again, so a difference here can change bytes" % (rec.get("renderer"), now))
+    opened = []
+    o = rec["options"]
+    try:
+        return _build(pdf, rec["engines"]["requested"], o["dpi"], out_dir, o["lexicon"],
+                      heartbeat, o["strict"], o["orphan_lines"], opened, replayed=rec)
+    finally:
+        for d in opened:
+            if not d.is_closed:
+                d.close()
+
+
+def _exit_code(hdr):
     # 🔴 v0.3.0, from the same review that refuted the coverage metric. With
     # `--no-strict` the run completes, and until now it also exited 0 -- so a
     # pipeline that checks only the exit code could not tell a full quorum from
@@ -1187,6 +1397,80 @@ def main(argv=None):
               % ", ".join(hdr["engines_unknown_name"]))
         return 1
     return 0
+
+
+def _run_cli(fn, *a, **kw):
+    """One place for the exit codes 2 and 3 of `build` and `replay`."""
+    try:
+        return fn(*a, **kw), None
+    except ScanQuorumRefusal as e:
+        print("\n  exit 2: refused, nothing was written.\n  %s" % e, file=sys.stderr)
+        return None, 2
+    except Exception:
+        # Not 1: 1 promises a written file. Whatever this run wrote, if anything,
+        # was written by code that then failed, and must not be used.
+        traceback.print_exc()
+        print("\n  exit 3: internal error -- a bug in scanquorum, not a problem with the "
+              "input. Do not use any output of this run; the traceback above is the "
+              "report.", file=sys.stderr)
+        return None, 3
+
+
+def replay_main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="scanquorum replay",
+        description="Rebuild .md / .unconfirmed.json / .evidence.json from a recording made by "
+                    "`build --dump-raw`, with no OCR engine. Exit codes as for build.")
+    ap.add_argument("recording", help="the <stem>.raw.json that build --dump-raw wrote")
+    ap.add_argument("pdf", help="the PDF it was recorded from (checked by sha256)")
+    ap.add_argument("--out-dir", help="where to write the three files (default: next to the PDF)")
+    ap.add_argument("--heartbeat", type=int, default=900,
+                    help="seconds between progress files (default 900 = 15 min)")
+    a = ap.parse_args(argv)
+    hdr, code = _run_cli(replay, a.recording, a.pdf, out_dir=a.out_dir, heartbeat=a.heartbeat)
+    return code if hdr is None else _exit_code(hdr)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="scanquorum build")
+    ap.add_argument("pdf")
+    ap.add_argument("--engines", default="rapidocr_multi,rapidocr_en,tesseract")
+    ap.add_argument("--dpi", type=int, default=300)
+    ap.add_argument("--out-dir")
+    ap.add_argument("--lexicon", help="JSON word->count, built from the document's own text")
+    ap.add_argument("--heartbeat", type=int, default=900,
+                    help="seconds between progress files (default 900 = 15 min)")
+    ap.add_argument("--no-strict", dest="strict", action="store_false",
+                    help="produce output even when fewer than two OCR engines loaded "
+                         "or an engine name is unknown. The result is then NOT a quorum "
+                         "and the header says so; off by default since v0.3.0.")
+    ap.add_argument("--no-orphan-lines", dest="orphan_lines", action="store_false",
+                    help="do not recover OCR lines the PDF's text layer does not cover "
+                         "(exact v0.2.2 emission). See ORPHAN_MIN_COVER in build.py.")
+    ap.add_argument("--dump-raw", metavar="DIR",
+                    help="also write DIR/<stem>.raw.json: every engine's readings, timings and "
+                         "versions, taken before voting. `scanquorum replay` rebuilds the three "
+                         "files from it with no OCR. The outputs do not change.")
+    a = ap.parse_args(argv)
+    # A refusal is "cannot run": exit 2, the code `doctor` uses for that state,
+    # and a message instead of a traceback. Left uncaught it exited 1 -- the code
+    # for "the file was written but the quorum is degraded" -- so a pipeline
+    # reading the exit code would go looking for an output that was never made.
+    # v0.3.1: the same holds for a lexicon or a PDF that cannot be read, which in
+    # 0.3.0 still left as tracebacks with exit 1.
+    try:
+        lex = json.loads(pathlib.Path(a.lexicon).read_text(encoding="utf-8")) if a.lexicon else {}
+    except (OSError, ValueError) as e:
+        print("\n  exit 2: refused, nothing was written.\n  --lexicon %s is not a readable "
+              "JSON file: %s" % (a.lexicon, e), file=sys.stderr)
+        return 2
+    # v0.3.1: "rapidocr_multi, rapidocr_en" -- a space after the comma -- was an
+    # unknown engine " rapidocr_en" and a refusal.
+    names = tuple(x.strip() for x in a.engines.split(",") if x.strip())
+    hdr, code = _run_cli(build, a.pdf, engines=names, dpi=a.dpi,
+                         out_dir=a.out_dir, lexicon=lex, heartbeat=a.heartbeat,
+                         strict=a.strict, orphan_lines=a.orphan_lines, dump_raw=a.dump_raw)
+    return code if hdr is None else _exit_code(hdr)
 
 
 if __name__ == "__main__":

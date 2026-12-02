@@ -19,9 +19,12 @@ two runs in parallel cannot collide over the same scratch path.
 import os
 import re
 import html
+import time
 import shutil
 import subprocess
 import pymupdf
+
+from .. import raw
 
 EXE = os.environ.get("TESSERACT_EXE") or shutil.which("tesseract")
 if not EXE or not os.path.exists(EXE):
@@ -39,6 +42,16 @@ RE_TAG = re.compile(r"<[^>]+>")
 # This engine returns word-level boxes. See build.py for why it matters.
 GRANULARITY = "word"
 
+# Everything after `--dpi N` on the command line. One list, so the recording
+# (describe) can never name other flags than run() passes.
+FLAGS = ("-l", "eng", "--psm", "3", "hocr")
+
+
+def describe():
+    """The binary's version line, the flags and eng.traineddata by sha256 -- recorded
+    by `build --dump-raw`, never voted on."""
+    return raw.describe_tesseract(EXE, FLAGS)
+
 
 def run(pdf, dpi=300, progress=None):
     env = dict(os.environ)
@@ -47,10 +60,12 @@ def run(pdf, dpi=300, progress=None):
     k = 72.0 / dpi
     out = {}
     for pi in range(doc.page_count):
+        t0 = time.perf_counter()
         png = doc[pi].get_pixmap(dpi=dpi).tobytes("png")
-        p = subprocess.run([EXE, "stdin", "stdout", "--dpi", str(dpi), "-l", "eng",
-                            "--psm", "3", "hocr"],
+        t1 = time.perf_counter()
+        p = subprocess.run([EXE, "stdin", "stdout", "--dpi", str(dpi)] + list(FLAGS),
                            input=png, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        t2 = time.perf_counter()
         if p.returncode != 0:
             raise RuntimeError("tesseract failed on page %d: %s"
                                % (pi, p.stderr.decode("utf-8", "replace")[-300:]))
@@ -63,7 +78,8 @@ def run(pdf, dpi=300, progress=None):
                 boxes.append({"t": t, "s": conf / 100.0,
                               "b": [round(x0 * k, 2), round(y0 * k, 2),
                                     round(x1 * k, 2), round(y1 * k, 2)]})
-        out[str(pi)] = {"boxes": boxes}
+        # P24: render + PNG, then the binary. Recorded by --dump-raw; never voted on.
+        out[str(pi)] = {"boxes": boxes, "timing": raw.page_timing(t1 - t0, t2 - t1)}
         if progress:
             progress(pi + 1, doc.page_count, "tesseract")
     doc.close()

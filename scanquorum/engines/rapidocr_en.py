@@ -15,9 +15,13 @@ all -- neither detector nor recogniser. Asking for one raises. When one branch o
 a config turns out not to exist, check every branch of that family, not just the
 one that broke.
 """
+import time
+
 import numpy as np
 import pymupdf
 from rapidocr import RapidOCR, ModelType, OCRVersion, LangRec   # noqa: F401
+
+from .. import raw
 
 _DET = {"Det.ocr_version": OCRVersion.PPOCRV6, "Det.model_type": ModelType.MEDIUM}
 PARAMS = dict(_DET, **{"Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.model_type": ModelType.MOBILE, "Rec.lang_type": LangRec.EN})
@@ -36,12 +40,19 @@ def _engine():
 GRANULARITY = "line"
 
 
+def describe():
+    """What produced the readings -- versions, effective settings, model files by
+    sha256. Called by `build --dump-raw` after run(); never voted on."""
+    return raw.describe_rapidocr(_ENGINE, PARAMS)
+
+
 def run(pdf, dpi=300, progress=None):
     doc = pymupdf.open(pdf)
     eng = _engine()
     k = 72.0 / dpi
     out = {}
     for pi in range(doc.page_count):
+        t0 = time.perf_counter()
         pm = doc[pi].get_pixmap(dpi=dpi)
         arr = np.frombuffer(pm.samples, dtype=np.uint8).reshape(pm.height, pm.width, pm.n)
         if pm.n >= 3:
@@ -49,7 +60,9 @@ def run(pdf, dpi=300, progress=None):
             # backwards does not crash; it quietly costs accuracy.
             arr = np.ascontiguousarray(arr[:, :, 2::-1])
         boxes = []
+        t1 = time.perf_counter()
         res = eng(arr)
+        t2 = time.perf_counter()
         if getattr(res, "txts", None):
             for box, txt, sc in zip(res.boxes, res.txts, res.scores):
                 xs = [float(p[0]) for p in box]
@@ -57,7 +70,10 @@ def run(pdf, dpi=300, progress=None):
                 boxes.append({"t": str(txt), "s": round(float(sc), 4),
                               "b": [round(min(xs) * k, 2), round(min(ys) * k, 2),
                                     round(max(xs) * k, 2), round(max(ys) * k, 2)]})
-        out[str(pi)] = {"boxes": boxes}
+        # P24: where this page's time went (render, the call, RapidOCR's own
+        # det/cls/rec). Recorded by --dump-raw; the vote reads only "boxes".
+        out[str(pi)] = {"boxes": boxes,
+                        "timing": raw.page_timing(t1 - t0, t2 - t1, getattr(res, "elapse_list", None))}
         if progress:
             progress(pi + 1, doc.page_count, "rapidocr_en")
     doc.close()
