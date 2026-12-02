@@ -62,6 +62,15 @@ jobs:
           SCANQUORUM_REQUIRE_ENGINES: "1"
         run: python tests/test_front_matter.py
 
+      # P24 step 1. `build --dump-raw` and `scanquorum replay` on stand-in
+      # engines: replay must rebuild the three files and the exit code byte for
+      # byte in a process where rapidocr, onnxruntime and every engine adapter are
+      # blocked. numpy is for the one adapter-timing test and nothing else.
+      - name: a recorded run replays byte for byte, with no OCR engine
+        run: |
+          python -m pip install numpy
+          python tests/test_replay.py
+
   doctor:
     name: doctor reports a degraded quorum honestly
     runs-on: ubuntu-latest

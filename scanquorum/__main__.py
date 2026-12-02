@@ -4,6 +4,8 @@ USAGE = """scanquorum <command> [options]
 
   doctor             check the install and say exactly what is missing. RUN THIS FIRST.
   build <pdf>        read a PDF with every installed engine, write .md + unconfirmed index
+                     (--dump-raw DIR also keeps every engine's readings for replay)
+  replay <raw> <pdf> rebuild the three files from a --dump-raw recording, with no OCR
   verify-ai          ask a vision model about the unconfirmed places (it may only CHOOSE)
   version
 
@@ -21,6 +23,9 @@ def main():
         return m(rest)
     if cmd == "build":
         from .build import main as m
+        return m(rest)
+    if cmd == "replay":
+        from .build import replay_main as m
         return m(rest)
     if cmd in ("verify-ai", "verify_ai"):
         from .verify_ai import main as m

@@ -9,7 +9,7 @@ __version__ = "0.3.2"
 # package itself. Lazy, so `import scanquorum` (and the replay suites, which
 # install nothing) does not load the pipeline.
 _EXPORTS = ("ScanQuorumRefusal", "ScanQuorumInsufficientEngines", "ScanQuorumUnknownEngine",
-            "ScanQuorumUnreadableInput", "ScanQuorumInternalError")
+            "ScanQuorumUnreadableInput", "ScanQuorumBadOption", "ScanQuorumInternalError")
 
 
 def __getattr__(name):
