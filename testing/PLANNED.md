@@ -639,9 +639,14 @@ medium recogniser alone ≤ 2.38×; shared detector plus a free recogniser ≤ 4
    `scanquorum replay <raw> <pdf>`, per-stage ETA in `progress()`, the three files staged then replaced with the old
    `.md` retracted first and the `.md` last, adapter page timing and `describe()`. `tests/test_replay.py` 7/7 (9/9
    required branches); byte A/B against v0.3.2 identical in 4 cases; every suite green with the OCR engines blocked;
-   a case-name scan of the diff, the tree, the built wheel and the commit and PR texts is clean. Still open before the
-   PR leaves draft: one real public page through `build --dump-raw` and `replay` (the machine was busy with a long OCR
-   run), which also runs `describe()` and the page timings on real engines. **Not claimed: surviving a power cut.** The guarantee is against a killed process; a durable
+   a case-name scan of the diff, the tree, the built wheel and the commit and PR texts is clean. ✅ **Real engines,
+   2026-12-02, idle machine** (rapidocr 3.9.2, onnxruntime 1.28.0 at its default threads, PyMuPDF 1.28.2, Tesseract
+   5.5.3; `samples/02`, 2 pages): `build --dump-raw` exit 0 in 90 s, `replay` exit 0 in 0.2 s; the three files
+   byte-identical between the build, `replay`, and `replay` with `rapidocr`, `onnxruntime` and the adapters blocked; a
+   separate plain build (no `--dump-raw`) and v0.3.2's run of 2026-11-30 wrote the same three files; `describe()` of
+   all three engines has no error field (six ONNX files by sha256; ORT session threads `0` = onnxruntime's default,
+   spinning not set); `replay` refuses an altered reading, the file cut in half and another sample PDF (exit 2, nothing
+   written). PR #10 left draft the same day. **Not claimed: surviving a power cut.** The guarantee is against a killed process; a durable
    rename would need an fsync of the directory on Linux and `F_FULLFSYNC` on macOS, whose `fsync` stops at the
    drive's cache. Add it only if a runner needs it. Original text: `build --dump-raw <dir>`: per document, after
    `run_engines()` and before layout, one atomic JSON (tmp + `os.replace`): schema version, source sha256, page sizes, DPI,
@@ -654,7 +659,15 @@ medium recogniser alone ≤ 2.38×; shared detector plus a free recogniser ≤ 4
    A normal build's bytes do not change (no evidence version). OK iff replay reproduces the three files byte-for-byte and
    the exit code on stand-in-engine fixtures that reach VOTE, SEP, ONLY_ONE, NO_OCR, OCR_BLIND, a missing engine and an
    adapter exception, and an interrupted dump never reads as complete; one real public page once the machine is idle.
-2. **Measure on an idle machine.** (a) Stage split again at the production thread count; log the recogniser's real batch
+2. **Measure on an idle machine.** First idle point (2026-12-02, step 1's real-engine check, `samples/02`, 2 pages,
+   onnxruntime's default threads, spinning on): seconds per page `rapidocr_multi` det 6.6–7.2, cls 0.1–0.2, rec (v6
+   medium) 21.4–26.7; `rapidocr_en` det 6.7–7.4, rec (v5 mobile EN) 2.5–2.9; Tesseract 1.7–1.8; ~44 s per page in all,
+   the medium recogniser ~54 %. Its gap to the EN recogniser is 8–9× here, not the 39× measured at 4 threads beside the
+   pilot (other public pages of similar size; threads and load changed together, so which one did it is not separated).
+   Two real builds that day and v0.3.2's run of 2026-11-30 wrote byte-identical files. RapidOCR builds three ORT
+   sessions per engine (det, cls, rec), so one process holds six, each with its own intra-op pool by default; the
+   build's process tree peaked at 210 threads. onnxruntime's threading doc also offers one global intra-op pool shared
+   by sessions (whether Python exposes it was not checked). (a) Stage split again at the production thread count; log the recogniser's real batch
    shapes `N×3×48×W`; medium vs small at widths 320/640/1280/2048, batch 1 vs 6, CPU arena on/off, ORT per-op profile;
    the same crops through OpenVINO. Not autoregressive: the shipped medium file has one output and no Loop/If/Scan.
    (b) Determinism: the current detector twice on one page; both adapters' det + cls output on the canary; explain the
