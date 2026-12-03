@@ -709,6 +709,10 @@ medium recogniser alone ≤ 2.38×; shared detector plus a free recogniser ≤ 4
    **Done 2026-12-03: PR #12, branch `p24-denormal-flush`, stacked on #10, not merged.**
    - *How.* Both adapters build their engine through `scanquorum/engines/_denormals.py`. It wraps RapidOCR's
      `OrtInferSession._init_sess_opts` (the same code in 3.9.2 and 3.10.0) only while the engine is constructed.
+     RapidOCR 3.10 builds its three sessions lazily, on the first page, so the first commit set no flag there; the
+     doctor job caught it. The second commit (fb56bed) calls 3.10's `_load_*_model` loaders inside the window.
+   - *Gate version.* The byte gate below ran on 3.9.2, where the fix changes nothing. On 3.10.0 the flag is checked
+     (doctor job); the bytes are not gated.
    - *Checks.* `describe()` reads the flag back from every session and records whether the calling thread flushes.
      `tests/test_denormals.py` pins both: on stand-ins on every OS, and on the real engines in the doctor job.
    - *Byte gate*, parent commit vs branch, on the 5 samples and the canary (65 pages): the three files, the exit codes
