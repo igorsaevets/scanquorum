@@ -694,8 +694,9 @@ medium recogniser alone ≤ 2.38×; shared detector plus a free recogniser ≤ 4
    vs 6 changes 6–15 % per line; the CPU arena (off by default in RapidOCR) < 5 %; v6 small vs medium at the same shape
    57× (accuracy not measured). Not measured: OpenVINO on the same crops. (c) 8 cells, every process building the whole
    canary, all with denormals flushed except P: the pilot's 3 × 8 layout without the flush 54.8 pages/h, with it
-   325–356 (6.2×); 3 × 8 with spinning off +6.9 %, the same at Normal priority with the HighQoS opt-out +8.5 %, 2 × 12
-   −12.6 %, 1 × 24 −40.6 %; every process wrote the same bytes. **VERDICT: NOT OK** — no layout beats control by ≥ 15 %
+   325–356 (6.2×); 3 × 8 with spinning off +6.9 %, the same at Normal priority +8.5 %, 2 × 12
+   −12.6 %, 1 × 24 −40.6 %; every process wrote the same bytes. The per-process HighQoS opt-out did NOT take effect
+   (the call got a truncated process handle and failed), so QoS is not measured. **VERDICT: NOT OK** — no layout beats control by ≥ 15 %
    and the control drifted 9 % (355.7 → 341.5 → 325.1, heat over 1.5 h of load): keep 3 × 8. The 39× has a measured
    cause: the thread count times the denormal penalty (at the production layout the ratio is 27.6× without the flush,
    2.2–2.8× with it).
