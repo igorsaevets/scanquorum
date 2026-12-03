@@ -256,7 +256,8 @@ def describe_rapidocr(engine, params):
                     "enable_cpu_mem_arena": so.enable_cpu_mem_arena,
                     "graph_optimization_level": str(so.graph_optimization_level),
                     "execution_mode": str(so.execution_mode)}
-            for key in ("session.intra_op.allow_spinning", "session.inter_op.allow_spinning"):
+            for key in ("session.intra_op.allow_spinning", "session.inter_op.allow_spinning",
+                        "session.set_denormal_as_zero"):
                 try:
                     opts[key] = so.get_session_config_entry(key)
                 except Exception:
