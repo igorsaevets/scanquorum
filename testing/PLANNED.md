@@ -706,6 +706,25 @@ medium recogniser alone ≤ 2.38×; shared detector plus a free recogniser ≤ 4
    before claiming any speed there. A changed byte makes it an evidence-version question for the gold set, not a speed
    fix. Alone it gave ~4× (6× whole-pool at 3 × 8), more than steps 3 and 4 were expected to give together; re-measure
    step 4's OpenVINO gain against it (whether OpenVINO flushes denormals by default was not checked).
+   **Done 2026-12-03: PR #12, branch `p24-denormal-flush`, stacked on #10, not merged.**
+   - *How.* Both adapters build their engine through `scanquorum/engines/_denormals.py`. It wraps RapidOCR's
+     `OrtInferSession._init_sess_opts` (the same code in 3.9.2 and 3.10.0) only while the engine is constructed.
+   - *Checks.* `describe()` reads the flag back from every session and records whether the calling thread flushes.
+     `tests/test_denormals.py` pins both: on stand-ins on every OS, and on the real engines in the doctor job.
+   - *Byte gate*, parent commit vs branch, on the 5 samples and the canary (65 pages): the three files, the exit codes
+     and all 54,584 raw boxes are identical. Replays are identical both ways: new code on old recordings, old code on
+     new ones.
+   - *Speed.* OCR 4083.8 → 955.9 s (4.27×). samples/05 alone: 3007.8 → 659.0 s; its medium recogniser 2131.3 → 288.3 s.
+   - *Found on the way.*
+     - onnxruntime gives the CALLING thread flush-to-zero only from the first session of a process (`std::call_once`)
+       and keeps it for the whole process. Measured on 1.28.0: off-then-on leaves it IEEE, on-then-off keeps it, and a
+       new Python thread starts IEEE.
+     - The flag is ignored on ARM.
+     - Upstream, RapidAI/RapidOCR#743 (open since 2026-09-30) reports the same weights. It proposes zeroing them in the
+       published models, which is onnxruntime's own recommendation. If a release does that, the model sha256 changes and
+       this gate must be run again.
+   - *Release note.* The release that ships it should say "OCR ~4× faster on x86, output unchanged".
+   - *Not measured:* the speed on Linux and on ARM; zeroed weights as an alternative that needs no thread state.
 3. **Shared detector + classifier (target: byte-identical).** Flag, default off. Preprocess → det → cls once; each
    recogniser gets its own copy of the det result and crops (`build_final_output` reassigns `det_res.boxes`); each head
    keeps its own empty-text and `text_score` filters; no batching across heads; a failed shared detector makes BOTH
