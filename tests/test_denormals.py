@@ -65,6 +65,27 @@ class Hook(unittest.TestCase):
         self.assertIs(cls.__dict__["_init_sess_opts"], original)
         self.assertEqual(cls({}).opts.entries, {})            # a session built later is untouched
 
+    def test_sessions_rapidocr_3_10_builds_lazily_are_built_inside_the_window(self):
+        mods, cls = stand_in()
+
+        class Lazy:                                           # 3.10: no session until the first page
+            def __init__(self):
+                self.text_det = self.text_cls = self.text_rec = None
+
+            def _load_det_model(self):
+                self.text_det = cls({})
+
+            def _load_cls_model(self):
+                self.text_cls = cls({})
+
+            def _load_rec_model(self):
+                self.text_rec = cls({})
+        with mock.patch.dict(sys.modules, mods):
+            eng, hook = _denormals.build(Lazy)
+        self.assertEqual(hook, "wrapped, sessions built ahead of the first page")
+        self.assertEqual([s.opts.entries for s in (eng.text_det, eng.text_cls, eng.text_rec)],
+                         [{_denormals.KEY: "1"}] * 3)
+
     def test_the_method_is_put_back_when_the_engine_fails_to_build(self):
         mods, cls = stand_in()
         original = cls.__dict__["_init_sess_opts"]
@@ -143,7 +164,7 @@ class RealEngines(unittest.TestCase):
         print("\n" + json.dumps(res, indent=1))
         for name, r in res.items():
             self.assertEqual(r["errors"], [], name)
-            self.assertEqual(r["denormals"]["hook"], "wrapped", name)
+            self.assertTrue(r["denormals"]["hook"].startswith("wrapped"), (name, r["denormals"]["hook"]))
             self.assertEqual(set(r["flags"]), {"text_det", "text_cls", "text_rec"}, name)
             self.assertEqual(set(r["flags"].values()), {"1"}, (name, r["flags"]))
             # onnxruntime implements the flag on x86 only; elsewhere the thread stays IEEE.

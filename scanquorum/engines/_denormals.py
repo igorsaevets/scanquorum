@@ -34,6 +34,12 @@ import struct
 
 KEY = "session.set_denormal_as_zero"
 
+# RapidOCR 3.10 no longer builds its three sessions in the constructor: it builds each one on
+# first use, from inside the first page's call, outside any window we could open around the
+# constructor. These loaders are called here, inside the window, so the sessions carry the flag
+# and exist before the first page, as they do in 3.9 (where the loaders do not exist).
+_LAZY_LOADERS = ("_load_det_model", "_load_cls_model", "_load_rec_model")
+
 
 def build(factory):
     """Call factory() -- which constructs a RapidOCR engine -- with KEY = "1" added to the
@@ -56,7 +62,11 @@ def build(factory):
 
     cls._init_sess_opts = staticmethod(with_flag)
     try:
-        return factory(), "wrapped"
+        engine = factory()
+        loaded = [n for n in _LAZY_LOADERS if callable(getattr(engine, n, None))]
+        for n in loaded:
+            getattr(engine, n)()
+        return engine, "wrapped" + (", sessions built ahead of the first page" if loaded else "")
     finally:
         cls._init_sess_opts = saved
 
