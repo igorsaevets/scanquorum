@@ -677,6 +677,34 @@ medium recogniser alone ≤ 2.38×; shared detector plus a free recogniser ≤ 4
    best cell at Normal priority with the per-process HighQoS opt-out; AC, Best performance, randomized order, whole-pool
    pages per hour, hashes identical. OK iff the chosen cell beats control by ≥ 15 % with control drift ≤ 5 % and the 39×
    recogniser gap has a measured cause.
+   **Measured 2026-12-03** (idle machine, AC, Windows "Best performance", i9-13980HX 8 P + 16 E, rapidocr 3.9.2,
+   onnxruntime 1.28.0; a 12-page canary of public and synthetic pages: four dense pages of `samples/05`, the densest
+   page of `samples/01`–`04`, Russian, blank, a sideways scan, a wide table). A default onnxruntime session here has a
+   24-thread pool (the physical cores, P and E alike), so one process holds six such pools. (b) ✅ The detector is
+   deterministic: the same input twice, and at 1, 8 and 24 threads, gives bitwise-equal probability maps; both RapidOCR
+   heads get the same det input and output, cls output and recogniser batches. The README's 2,921 of 3,006 is the
+   per-head `text_score` filter: on the canary 1,218 of 1,237 boxes are identical and every other box was dropped by one
+   head for a score < 0.5 (empty-text drops 0). (a) Real batches: N = 6 in 96 %, W median 682, p90 1,251, max 1,853.
+   Idle, on the same batches, the medium/EN ratio follows the thread count: 69× at 1 thread, 46× at 4, 31× at 8, 12× at
+   24; beside a pilot-like load at 4 threads 51×. The medium recogniser is 98 % Conv, and three 1×1 convolutions take
+   60 % of it at ~100× the time a GEMM of their size needs: **the v6 medium models carry subnormal weights** (detector
+   14.5 %, one tensor 88.7 %; recogniser 1.03 %), and onnxruntime keeps IEEE denormals by default. With the session
+   option `session.set_denormal_as_zero = 1` the whole canary's OCR took 190.5 s instead of 747.8 s (3.93×), and the
+   three output files and all 8,835 raw boxes stayed identical. Cost is linear in width (W 320 → 2048: 6.5×); batch 1
+   vs 6 changes 6–15 % per line; the CPU arena (off by default in RapidOCR) < 5 %; v6 small vs medium at the same shape
+   57× (accuracy not measured). Not measured: OpenVINO on the same crops. (c) 8 cells, every process building the whole
+   canary, all with denormals flushed except P: the pilot's 3 × 8 layout without the flush 54.8 pages/h, with it
+   325–356 (6.2×); 3 × 8 with spinning off +6.9 %, the same at Normal priority with the HighQoS opt-out +8.5 %, 2 × 12
+   −12.6 %, 1 × 24 −40.6 %; every process wrote the same bytes. **VERDICT: NOT OK** — no layout beats control by ≥ 15 %
+   and the control drifted 9 % (355.7 → 341.5 → 325.1, heat over 1.5 h of load): keep 3 × 8. The 39× has a measured
+   cause: the thread count times the denormal penalty (at the production layout the ratio is 27.6× without the flush,
+   2.2–2.8× with it).
+2b. **Flush denormals (new, before step 3; target: byte-identical).** Turn `session.set_denormal_as_zero` on for every
+   onnxruntime session of both RapidOCR adapters (RapidOCR 3.9.2 has no key for it), record it in `describe()` and the
+   raw dump, and prove the three files identical on the samples and the canary; measure the CI's ARM and Linux legs
+   before claiming any speed there. A changed byte makes it an evidence-version question for the gold set, not a speed
+   fix. Alone it gave ~4× (6× whole-pool at 3 × 8), more than steps 3 and 4 were expected to give together; re-measure
+   step 4's OpenVINO gain against it (whether OpenVINO flushes denormals by default was not checked).
 3. **Shared detector + classifier (target: byte-identical).** Flag, default off. Preprocess → det → cls once; each
    recogniser gets its own copy of the det result and crops (`build_final_output` reassigns `det_res.boxes`); each head
    keeps its own empty-text and `text_score` filters; no batching across heads; a failed shared detector makes BOTH
