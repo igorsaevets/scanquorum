@@ -22,17 +22,20 @@ import pymupdf
 from rapidocr import RapidOCR, ModelType, OCRVersion, LangRec   # noqa: F401
 
 from .. import raw
+from . import _denormals
 
 _DET = {"Det.ocr_version": OCRVersion.PPOCRV6, "Det.model_type": ModelType.MEDIUM}
 PARAMS = dict(_DET, **{"Rec.ocr_version": OCRVersion.PPOCRV6, "Rec.model_type": ModelType.MEDIUM})
 
 _ENGINE = None
+_HOOK = None
 
 
 def _engine():
-    global _ENGINE
+    global _ENGINE, _HOOK
     if _ENGINE is None:
-        _ENGINE = RapidOCR(params=dict(PARAMS))
+        # Flush-to-zero on every onnxruntime session: ~4x faster, same bytes. _denormals.py says why.
+        _ENGINE, _HOOK = _denormals.build(lambda: RapidOCR(params=dict(PARAMS)))
     return _ENGINE
 
 
@@ -43,7 +46,9 @@ GRANULARITY = "line"
 def describe():
     """What produced the readings -- versions, effective settings, model files by
     sha256. Called by `build --dump-raw` after run(); never voted on."""
-    return raw.describe_rapidocr(_ENGINE, PARAMS)
+    d = raw.describe_rapidocr(_ENGINE, PARAMS)
+    d["denormals"] = _denormals.describe(_HOOK)
+    return d
 
 
 def run(pdf, dpi=300, progress=None):

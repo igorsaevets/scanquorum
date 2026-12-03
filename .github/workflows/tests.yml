@@ -71,6 +71,14 @@ jobs:
           python -m pip install numpy
           python tests/test_replay.py
 
+      # P24 step 2b. Flush-to-zero on the RapidOCR adapters' onnxruntime sessions,
+      # here on stand-ins (no OCR package in this job): every session built inside
+      # the hook gets the flag, RapidOCR's method is put back, a RapidOCR without
+      # the hook still builds and says so, and the probe that tells whether a thread
+      # flushes subnormal numbers reads both states. The real engines: doctor job.
+      - name: the denormal flush hook, on stand-ins
+        run: python tests/test_denormals.py
+
   doctor:
     name: doctor reports a degraded quorum honestly
     runs-on: ubuntu-latest
@@ -131,3 +139,13 @@ jobs:
         env:
           SCANQUORUM_REQUIRE_ENGINES: "1"
         run: python tests/test_strict_and_mixed.py
+
+      # P24 step 2b on the real engines (the versions requirements.txt pins): every
+      # session of both RapidOCR adapters reads back session.set_denormal_as_zero = 1
+      # from onnxruntime, and on this x86-64 runner the calling thread flushes too.
+      # A RapidOCR release that moves the hook fails here, instead of quietly
+      # making OCR ~4x slower again.
+      - name: both RapidOCR adapters run with flush-to-zero
+        env:
+          SCANQUORUM_REQUIRE_ENGINES: "1"
+        run: python tests/test_denormals.py
